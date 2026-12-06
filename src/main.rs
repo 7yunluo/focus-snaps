@@ -1,18 +1,51 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 // 命令行入口
+mod model;
+
+#[cfg(target_os = "linux")]
 mod capture;
+#[cfg(target_os = "linux")]
 mod dmabuf;
+#[cfg(target_os = "linux")]
 mod doc;
+#[cfg(target_os = "linux")]
 mod export;
+#[cfg(target_os = "linux")]
 mod hole;
+#[cfg(target_os = "linux")]
 mod icons;
-mod overlay;
-mod paint;
-mod ui;
+#[cfg(target_os = "linux")]
 mod niri;
+#[cfg(target_os = "linux")]
+mod overlay;
+#[cfg(target_os = "linux")]
+mod paint;
+#[cfg(target_os = "linux")]
 mod theme;
+#[cfg(target_os = "linux")]
+mod ui;
+#[cfg(target_os = "linux")]
 mod windows;
 
-use std::io::Write;
+#[cfg(target_os = "windows")]
+mod win;
+
+#[cfg(target_os = "windows")]
+fn main() {
+    let code = win::cli::run();
+    std::process::exit(code);
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    linux_main::run();
+}
+
+#[cfg(target_os = "linux")]
+mod linux_main {
+    use super::*;
+    use std::io::Write;
 
 fn help() {
     println!(
@@ -100,26 +133,26 @@ fn log_panics() {
     }));
 }
 
-fn main() {
-    log_panics();
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let code = match argv.first().map(|s| s.as_str()) {
-        Some("grab") => cmd_grab(&argv[1..]),
-        Some("full") => cmd_full(&argv[1..]),
-        Some("list") => cmd_list(&argv[1..]),
-        Some("detect") => cmd_detect(&argv[1..]),
-        Some("--version") | Some("-V") => {
-            println!("FocusSnapS {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
-        Some("--help") | Some("-h") | Some("help") => {
-            help();
-            0
-        }
-        _ => cmd_overlay(&argv),
-    };
-    std::process::exit(code);
-}
+    pub fn run() {
+        log_panics();
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let code = match argv.first().map(|s| s.as_str()) {
+            Some("grab") => cmd_grab(&argv[1..]),
+            Some("full") => cmd_full(&argv[1..]),
+            Some("list") => cmd_list(&argv[1..]),
+            Some("detect") => cmd_detect(&argv[1..]),
+            Some("--version") | Some("-V") => {
+                println!("FocusSnapS {}", env!("CARGO_PKG_VERSION"));
+                0
+            }
+            Some("--help") | Some("-h") | Some("help") => {
+                help();
+                0
+            }
+            _ => cmd_overlay(&argv),
+        };
+        std::process::exit(code);
+    }
 
 fn cmd_overlay(argv: &[String]) -> i32 {
     let args = Args {
@@ -483,4 +516,5 @@ fn cmd_list(argv: &[String]) -> i32 {
         }
     }
     0
+}
 }

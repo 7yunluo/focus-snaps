@@ -1,6 +1,6 @@
 # FocusSnapS
 
-Wayland（niri / wlroots 系）下的截图与标注工具：一次抓屏后在每个显示器上铺一层浮层，框选、标注、保存或复制。
+Linux Wayland（niri / wlroots 系）与 Windows（原生 Win32 + Direct2D）下的截图与标注工具：一次抓屏后在每个显示器上铺一层浮层，框选、标注、保存或复制。
 
 ![FocusSnapS 使用效果](docs/promo/focus-snaps-promo.png)
 
@@ -20,6 +20,8 @@ Wayland（niri / wlroots 系）下的截图与标注工具：一次抓屏后在�
 
 ## 安装
 
+### Linux (Wayland)
+
 ```bash
 # Arch / pacman（在项目根目录）
 ./packaging/build-pkg.sh          # 打 tarball + makepkg -si，需要 sudo
@@ -30,20 +32,43 @@ cargo install --path . --root ~/.local --force
 
 装 `/usr/bin/FocusSnapS` 和桌面入口。依赖 `gtk4`、`gtk4-layer-shell`、`libnotify`；`wl-clipboard`（复制更可靠）与 `niri`（窗口选择）可选。
 
+### Windows
+
+原生 Win32 + Direct2D / DirectWrite 实现，单文件 `FocusSnapS.exe`，无外部 DLL 依赖：
+
+```powershell
+# 在项目根目录构建
+.\packaging\build-win.ps1
+# 或直接执行
+cargo build --release
+```
+
+生成 `target\release\FocusSnapS.exe`。
+
 ## 用法
 
 ```
-FocusSnapS                     打开浮层（所有显示器）
-FocusSnapS -o DP-2             只在指定显示器打开
+FocusSnapS                     Windows 下默认无黑框常驻系统托盘（再次运行可打开设置）；Linux 下打开浮层
+FocusSnapS snap [-o 显示器]    单次打开浮层（Windows/Linux）
+FocusSnapS settings            Windows 下直接打开「设置」窗口（可录制修改快捷键、保存目录、开机自启）
+FocusSnapS -o DP-2             只在指定显示器打开（Windows 下如 -o DISPLAY1）
 FocusSnapS --cursor            抓屏时带上鼠标指针
+FocusSnapS --tray [--hotkey Alt+Shift+S]
+                               Windows 托盘与全局热键常驻模式
 
-FocusSnapS grab -o DP-2 [--png 路径]
+FocusSnapS grab -o 显示器 [--png 路径]
                                  抓一帧；不给 --png 时输出 8 字节头（宽、高，u32 小端）+ BGRA 到 stdout
 FocusSnapS full [-o 显示器] [--png 路径]
                                  不打开浮层，直接整屏保存
 FocusSnapS list                列出显示器模式、旋转、逻辑尺寸与缩放
-FocusSnapS detect -o DP-2      试跑窗口识别并把结果打出来（排障用）
+FocusSnapS detect -o 显示器    试跑窗口识别并把结果打出来（排障用）
 ```
+
+### Windows 常驻托盘与设置
+
+- 双击 `FocusSnapS.exe` 即无黑框常驻后台并在任务栏托盘显示图标；默认全局热键为 `Alt+Shift+S`（区域截图）和 `Alt+Shift+F`（整屏保存）。
+- 左键单击托盘图标直接开始区域截图；右键菜单支持：区域截图、延迟 3 秒截图、整屏保存、整屏复制、开关抓屏指针、开关开机自启、打开截图目录、打开「设置...」窗口与退出。
+- 「设置」窗口支持点击快捷键框直接按键录制自定义组合键（`BackSpace` 清除）、热键冲突检测、图形化选择默认保存目录、默认画笔线宽、通知开关及开机自启动；配置保存在 `%APPDATA%\FocusSnapS\config.ini`。
 
 ### 浮层快捷键
 
@@ -67,12 +92,14 @@ FocusSnapS detect -o DP-2      试跑窗口识别并把结果打出来（排障�
 
 ## 保存位置
 
-默认 `$XDG_PICTURES_DIR/Screenshots`（未设置则为 `~/Pictures/Screenshots`），文件名 `年-月-日_时-分-秒.png`，重名自动加序号。用 `FOCUSSNAPS_DIR` 覆盖。
+- Linux：默认 `$XDG_PICTURES_DIR/Screenshots`（未设置则为 `~/Pictures/Screenshots`）
+- Windows：默认系统「图片」目录的 `Screenshots` 子目录（通常为 `%USERPROFILE%\Pictures\Screenshots`）
+
+文件名均为 `年-月-日_时-分-秒.png`，重名自动加序号。可用环境变量 `FOCUSSNAPS_DIR` 覆盖。
 
 ## 已知限制
 
 - 重新框选会重置标注（标注属于那一次选区）
-- 需要合成器支持 `zwlr_screencopy_manager_v1` 与 `zwlr_layer_shell_v1`
-- 文字输入依赖输入法，浮层需持有键盘焦点
-- 截图期间键盘由浮层接管：用 `-o` 只开单屏时会把焦点切到那块屏（退出时切回），打字不会漏给别的应用；多屏同时开浮层时，键盘作用于当前焦点那一块
-- 分数缩放的输出上，浮层边缘可能有几个逻辑像素压不到；导出的截图不受影响
+- Linux 端需要合成器支持 `zwlr_screencopy_manager_v1` 与 `zwlr_layer_shell_v1`
+- Linux 端文字输入依赖输入法，浮层需持有键盘焦点；分数缩放的输出上，浮层边缘可能有几个逻辑像素压不到（导出不受影响）
+- Linux 端截图期间键盘由浮层接管：用 `-o` 只开单屏时会把焦点切到那块屏（退出时切回），多屏同时开浮层时键盘作用于当前焦点那一块
