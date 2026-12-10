@@ -1,0 +1,51 @@
+name: windows-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update; rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --locked --bin FocusSnapS
+
+      - name: Smoke test
+        shell: cmd
+        run: |
+          mkdir dist
+          move target\release\FocusSnapS.exe dist\FocusSnapS.exe
+          cd dist
+          FocusSnapS.exe list
+
+      - name: Package
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Compress-Archive -Path dist\FocusSnapS.exe -DestinationPath "dist\FocusSnapS-$v-windows-x86_64.zip" -Force
+          Get-ChildItem dist | ForEach-Object { "{0} {1:N2} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FocusSnapS-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
