@@ -306,13 +306,24 @@ impl Doc {
         })
     }
 
-    /// 指针位置落在哪块屏的哪个窗口上（全局坐标）
+    /// 指针位置落在哪块屏的哪个窗口上（全局坐标）；不在任何窗口上时返回所在显示器整屏
     pub fn window_at(&self, x: f64, y: f64) -> Option<Rect> {
         self.outs
             .iter()
             .flat_map(|o| o.windows.iter())
             .find(|r| r.contains(x, y))
             .copied()
+            .or_else(|| {
+                self.out_at(x, y).map(|i| {
+                    let r = self.outs[i].rect();
+                    Rect {
+                        x0: r.0,
+                        y0: r.1,
+                        x1: r.2,
+                        y1: r.3,
+                    }
+                })
+            })
     }
 
     /// 一笔文字的包围框（全局逻辑坐标）
@@ -508,5 +519,27 @@ mod tests {
         doc.clear_all();
         assert_eq!(doc.text_sel, None);
         assert!(doc.text_box(0).is_none());
+    }
+
+    #[test]
+    fn window_at_falls_back_to_output_rect_when_not_on_window() {
+        let mut doc = doc_with_sel(400, 300);
+        let win = Rect {
+            x0: 20.0,
+            y0: 20.0,
+            x1: 180.0,
+            y1: 150.0,
+        };
+        doc.outs[0].windows = vec![win];
+        assert_eq!(doc.window_at(50.0, 50.0), Some(win));
+        assert_eq!(
+            doc.window_at(300.0, 200.0),
+            Some(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 400.0,
+                y1: 300.0,
+            })
+        );
     }
 }

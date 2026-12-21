@@ -2008,4 +2008,63 @@ mod tests {
         on_drag_end(&mut s, 0, 601.0, 601.0);
         assert_eq!(s.doc.sel, Some(existing));
     }
+
+    #[test]
+    fn hover_and_click_non_window_selects_full_monitor() {
+        let win = Rect {
+            x0: 100.0,
+            y0: 80.0,
+            x1: 900.0,
+            y1: 700.0,
+        };
+        let mut s = make_session(1.0, vec![win]);
+        s.doc.outs.push(WinOutput {
+            name: "DISPLAY2".into(),
+            device_name: "\\\\.\\DISPLAY2".into(),
+            origin: (1920.0, 0.0),
+            size: (2560.0, 1440.0),
+            dpi_scale: 1.5,
+            phys_bgra: Vec::new(),
+            phys_w: 2560,
+            phys_h: 1440,
+            windows: Vec::new(),
+            mosaic_data: None,
+        });
+
+        // 指向窗口时仍返回该窗口
+        assert_eq!(s.doc.window_at(300.0, 300.0), Some(win));
+
+        // 指向第一块屏的非窗口区域时返回第一块屏整屏
+        let mon1 = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1920.0,
+            y1: 1080.0,
+        };
+        assert_eq!(s.doc.window_at(1500.0, 500.0), Some(mon1));
+
+        // 指向第二块屏的非窗口区域时返回第二块屏整屏
+        let mon2 = Rect {
+            x0: 1920.0,
+            y0: 0.0,
+            x1: 4480.0,
+            y1: 1440.0,
+        };
+        assert_eq!(s.doc.window_at(2500.0, 600.0), Some(mon2));
+
+        // 单击非窗口区域直接选中整屏，且不经过 0x0
+        s.doc.hover = s.doc.window_at(1500.0, 500.0);
+        on_drag_begin(&mut s, 0, 1500.0, 500.0);
+        assert_eq!(s.doc.sel, None);
+        on_drag_end(&mut s, 0, 1500.0, 500.0);
+        assert_eq!(
+            s.doc.sel,
+            Some(Selection {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1920.0,
+                y1: 1080.0,
+            })
+        );
+    }
 }

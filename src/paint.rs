@@ -149,13 +149,17 @@ pub fn paint(
     }
 }
 
-/// 悬停窗口的高亮框（全局逻辑坐标）
+/// 悬停窗口/整屏的高亮框（全局逻辑坐标）
 fn draw_hover(cr: &cairo::Context, r: Rect4, accent: (f64, f64, f64)) {
     let (x0, y0, x1, y1) = r;
     let _ = cr.save();
     cr.set_source_rgba(accent.0, accent.1, accent.2, 0.95);
     cr.set_line_width(2.0);
-    cr.rectangle(x0, y0, x1 - x0, y1 - y0);
+    if x1 - x0 > 2.0 && y1 - y0 > 2.0 {
+        cr.rectangle(x0 + 1.0, y0 + 1.0, x1 - x0 - 2.0, y1 - y0 - 2.0);
+    } else {
+        cr.rectangle(x0, y0, x1 - x0, y1 - y0);
+    }
     let _ = cr.stroke();
     let _ = cr.restore();
 }

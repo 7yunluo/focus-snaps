@@ -1272,6 +1272,9 @@ fn finish_layer(sess: &SessionRef, idx: usize, rects: &[crate::windows::Rect]) {
         o.windows = rects.to_vec();
     }
     let mut s = sess.borrow_mut();
+    if let Some((_, gx, gy)) = s.pointer_at {
+        s.update_hover(gx, gy);
+    }
     s.redraw();
     s.flush_pending();
 }

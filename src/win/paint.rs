@@ -348,6 +348,18 @@ impl WinDoc {
             .flat_map(|o| o.windows.iter())
             .find(|r| r.contains(x, y))
             .copied()
+            .or_else(|| {
+                // 指向非窗口区域时，回退到光标所在显示器整屏
+                self.out_at(x, y).map(|i| {
+                    let r = self.outs[i].rect();
+                    Rect {
+                        x0: r.0,
+                        y0: r.1,
+                        x1: r.2,
+                        y1: r.3,
+                    }
+                })
+            })
     }
 
     pub fn text_box(&self, i: usize) -> Option<Rect4> {
@@ -913,15 +925,17 @@ pub fn paint_monitor(
             draw_dashed_frame(rt, d2d, ts, scale, accent);
         }
     } else if let Some(h) = hover.filter(|h| intersect(*h, out_rect).is_some()) {
-        // 悬停窗口高亮框
+        // 悬停窗口/整屏高亮框（向内缩半个线宽，贴屏边缘时四边完整可见）
         if let Some(b) = brush(rt, accent, 0.95) {
+            let lw = 2.0 * scale;
+            let half = lw / 2.0;
+            let r = if h.2 - h.0 > lw && h.3 - h.1 > lw {
+                rect_f(h.0 + half, h.1 + half, h.2 - half, h.3 - half)
+            } else {
+                rect_f(h.0, h.1, h.2, h.3)
+            };
             unsafe {
-                rt.DrawRectangle(
-                    &rect_f(h.0, h.1, h.2, h.3),
-                    &b,
-                    (2.0 * scale) as f32,
-                    &d2d.round_stroke,
-                );
+                rt.DrawRectangle(&r, &b, lw as f32, &d2d.round_stroke);
             }
         }
     }
