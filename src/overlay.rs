@@ -26,6 +26,7 @@ pub struct Options {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum DragKind {
     None,
+    PendingNewSel,
     NewSel,
     Resize(usize),
     Move,
@@ -1389,8 +1390,11 @@ fn schedule_pointer(sess: &SessionRef) {
         s.pointer_queued = false;
         if let Some((i, x, y)) = s.pending_drag.take() {
             phase(5);
+            let prev = s.drag.kind;
             on_drag_update(&mut s, i, x, y);
-            s.redraw();
+            if !(prev == DragKind::PendingNewSel && s.drag.kind == DragKind::PendingNewSel) {
+                s.redraw();
+            }
         }
         if let Some((x, y)) = s.pending_hover.take() {
             if s.update_hover(x, y) {
@@ -1664,6 +1668,9 @@ fn make_window(app: &gtk::Application, sess: &SessionRef, idx: usize, monitor: &
                 if s.doc.borrow().sel.is_some() {
                     s.cancel_text();
                     s.doc.borrow_mut().clear_all();
+                    if let Some((_, gx, gy)) = s.pointer_at {
+                        s.update_hover(gx, gy);
+                    }
                     s.sync_ui();
                     s.redraw();
                 } else {
@@ -2377,7 +2384,7 @@ fn drag_cursor(kind: DragKind) -> Option<&'static str> {
     match kind {
         DragKind::Resize(h) => Some(handle_cursor(h)),
         DragKind::Move | DragKind::MoveText => Some("move"),
-        DragKind::NewSel | DragKind::Draw => Some("crosshair"),
+        DragKind::PendingNewSel | DragKind::NewSel | DragKind::Draw => Some("crosshair"),
         DragKind::None => None,
     }
 }
@@ -2449,27 +2456,12 @@ fn on_drag_begin(s: &mut Session, idx: usize, x: f64, y: f64) {
                 } else if contains(r, x, y) && !covers_most(r, out_size) {
                     s.drag.kind = DragKind::Move;
                 } else {
-                    s.drag.kind = DragKind::NewSel;
-                    let mut d = s.doc.borrow_mut();
-                    d.sel = Some(Selection {
-                        x0: x,
-                        y0: y,
-                        x1: x,
-                        y1: y,
-                    });
-                    d.active = None;
+                    // 等指针真正拖开再建新选区，避免单击选窗口时先闪暗或闪出 0×0/微小选框
+                    s.drag.kind = DragKind::PendingNewSel;
                 }
             }
             None => {
-                s.drag.kind = DragKind::NewSel;
-                let mut d = s.doc.borrow_mut();
-                d.sel = Some(Selection {
-                    x0: x,
-                    y0: y,
-                    x1: x,
-                    y1: y,
-                });
-                d.active = None;
+                s.drag.kind = DragKind::PendingNewSel;
             }
         },
         _ => {
@@ -2489,29 +2481,42 @@ fn on_drag_begin(s: &mut Session, idx: usize, x: f64, y: f64) {
                     text_size: None,
                 });
             } else {
-                s.drag.kind = DragKind::NewSel;
-                let mut d = s.doc.borrow_mut();
-                d.sel = Some(Selection {
-                    x0: x,
-                    y0: y,
-                    x1: x,
-                    y1: y,
-                });
-                d.active = None;
+                s.drag.kind = DragKind::PendingNewSel;
             }
         }
     }
 }
 
 fn on_drag_update(s: &mut Session, _idx: usize, x: f64, y: f64) {
+    const DRAG_START: f64 = 4.0;
     // 选区可以横跨多块屏，所以夹在整个布局的包围盒里，而不是当前这块屏
     let bbox = s.doc.borrow().bbox();
     let (x, y) = (x.clamp(bbox.0, bbox.2), y.clamp(bbox.1, bbox.3));
-    if (x - s.drag.anchor.0).abs() > 2.0 || (y - s.drag.anchor.1).abs() > 2.0 {
+    let dx = (x - s.drag.anchor.0).abs();
+    let dy = (y - s.drag.anchor.1).abs();
+    if s.drag.kind != DragKind::PendingNewSel && (dx > 2.0 || dy > 2.0) {
         s.drag.moved = true;
     }
 
     match s.drag.kind {
+        DragKind::PendingNewSel => {
+            if dx > DRAG_START || dy > DRAG_START {
+                s.drag.moved = true;
+                s.drag.kind = DragKind::NewSel;
+                {
+                    let mut d = s.doc.borrow_mut();
+                    d.sel = Some(Selection {
+                        x0: s.drag.anchor.0,
+                        y0: s.drag.anchor.1,
+                        x1: x,
+                        y1: y,
+                    });
+                    d.active = None;
+                }
+                // 真正进入框选拖动时再同步隐藏工具条与提示
+                s.sync_ui();
+            }
+        }
         DragKind::NewSel => {
             if let Some(sel) = s.doc.borrow_mut().sel.as_mut() {
                 sel.x1 = x;
@@ -2631,14 +2636,38 @@ fn on_drag_end(s: &mut Session, idx: usize, x: f64, y: f64) {
     }
     s.drag.ended = true;
     trace("松手");
-    let kind = s.drag.kind;
     // 松手位置也要落地：拖动中的几何是按帧合并着改的，最后一个位置可能还没处理
-    if !matches!(kind, DragKind::None) {
+    if !matches!(s.drag.kind, DragKind::None) {
         on_drag_update(s, idx, x, y);
     }
+    // on_drag_update 可能把 PendingNewSel 推进成 NewSel，这里再读取最终 kind
+    let kind = s.drag.kind;
     s.drag.kind = DragKind::None;
 
     match kind {
+        DragKind::PendingNewSel => {
+            if s.drag.saved_sel.is_none() {
+                let hover = {
+                    let d = s.doc.borrow();
+                    d.hover
+                        .filter(|r| r.contains(x, y))
+                        .or_else(|| d.window_at(x, y))
+                };
+                if let Some(r) = hover {
+                    let mut d = s.doc.borrow_mut();
+                    d.sel = Some(Selection {
+                        x0: r.x0,
+                        y0: r.y0,
+                        x1: r.x1,
+                        y1: r.y1,
+                    });
+                    d.strokes.clear();
+                    d.redo.clear();
+                    d.next_number = 1;
+                    d.hover = None;
+                }
+            }
+        }
         DragKind::NewSel => {
             let sel = s.doc.borrow().sel;
             let keep = sel
@@ -2654,7 +2683,12 @@ fn on_drag_end(s: &mut Session, idx: usize, x: f64, y: f64) {
                 d.hover = None;
             } else {
                 // 没拖动：先还原，再看是不是点了某个窗口
-                let hover = s.doc.borrow().hover.filter(|r| r.contains(x, y));
+                let hover = {
+                    let d = s.doc.borrow();
+                    d.hover
+                        .filter(|r| r.contains(x, y))
+                        .or_else(|| d.window_at(x, y))
+                };
                 let saved_sel = s.drag.saved_sel;
                 let saved_n = s.drag.saved_strokes;
                 let saved_num = s.drag.saved_number;
@@ -2893,6 +2927,9 @@ fn on_key(s: &mut Session, idx: usize, key: gdk::Key, mods: gdk::ModifierType) -
             let mut d = s.doc.borrow_mut();
             d.clear_all();
             drop(d);
+            if let Some((_, gx, gy)) = s.pointer_at {
+                s.update_hover(gx, gy);
+            }
             s.sync_ui();
             s.redraw();
             glib::Propagation::Stop

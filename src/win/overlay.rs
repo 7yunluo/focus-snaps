@@ -81,6 +81,7 @@ const WM_DELAYED_QUIT: u32 = WM_APP + 102;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum DragKind {
     None,
+    PendingNewSel,
     NewSel,
     Resize(usize),
     Move,
@@ -92,6 +93,7 @@ enum DragKind {
 struct DragState {
     kind: DragKind,
     anchor: (f64, f64),
+    scale: f64,
     saved_sel: Option<Selection>,
     saved_strokes: usize,
     saved_number: u32,
@@ -107,6 +109,7 @@ impl Default for DragState {
         Self {
             kind: DragKind::None,
             anchor: (0.0, 0.0),
+            scale: 1.0,
             saved_sel: None,
             saved_strokes: 0,
             saved_number: 1,
@@ -431,7 +434,7 @@ fn cursor_name_at(s: &Session, idx: usize, gx: f64, gy: f64, lx: f64, ly: f64) -
     match s.drag.kind {
         DragKind::Resize(h) => return handle_cursor(h),
         DragKind::Move | DragKind::MoveText | DragKind::Toolbar => return IDC_SIZEALL,
-        DragKind::NewSel | DragKind::Draw => return IDC_CROSS,
+        DragKind::PendingNewSel | DragKind::NewSel | DragKind::Draw => return IDC_CROSS,
         DragKind::None => {}
     }
     match s.doc.tool {
@@ -478,6 +481,7 @@ fn on_drag_begin(s: &mut Session, idx: usize, gx: f64, gy: f64) {
     s.drag = DragState {
         kind: DragKind::None,
         anchor: (gx, gy),
+        scale,
         saved_sel: sel,
         saved_strokes: s.doc.strokes.len(),
         saved_number: s.doc.next_number,
@@ -509,25 +513,12 @@ fn on_drag_begin(s: &mut Session, idx: usize, gx: f64, gy: f64) {
                 } else if contains(r, gx, gy) && !covers_most(r, out_size) {
                     s.drag.kind = DragKind::Move;
                 } else {
-                    s.drag.kind = DragKind::NewSel;
-                    s.doc.sel = Some(Selection {
-                        x0: gx,
-                        y0: gy,
-                        x1: gx,
-                        y1: gy,
-                    });
-                    s.doc.active = None;
+                    // 等指针真正拖开再建新选区，避免单击时先闪出一个 0×0 选框
+                    s.drag.kind = DragKind::PendingNewSel;
                 }
             }
             None => {
-                s.drag.kind = DragKind::NewSel;
-                s.doc.sel = Some(Selection {
-                    x0: gx,
-                    y0: gy,
-                    x1: gx,
-                    y1: gy,
-                });
-                s.doc.active = None;
+                s.drag.kind = DragKind::PendingNewSel;
             }
         },
         _ => {
@@ -544,14 +535,7 @@ fn on_drag_begin(s: &mut Session, idx: usize, gx: f64, gy: f64) {
                     text_size: None,
                 });
             } else {
-                s.drag.kind = DragKind::NewSel;
-                s.doc.sel = Some(Selection {
-                    x0: gx,
-                    y0: gy,
-                    x1: gx,
-                    y1: gy,
-                });
-                s.doc.active = None;
+                s.drag.kind = DragKind::PendingNewSel;
             }
         }
     }
@@ -572,11 +556,27 @@ fn on_drag_update(s: &mut Session, gx: f64, gy: f64) {
 
     let bbox = s.doc.bbox();
     let (x, y) = (gx.clamp(bbox.0, bbox.2), gy.clamp(bbox.1, bbox.3));
-    if (x - s.drag.anchor.0).abs() > 2.0 || (y - s.drag.anchor.1).abs() > 2.0 {
+    let dx = (x - s.drag.anchor.0).abs();
+    let dy = (y - s.drag.anchor.1).abs();
+    if s.drag.kind != DragKind::PendingNewSel && (dx > 2.0 || dy > 2.0) {
         s.drag.moved = true;
     }
 
     match s.drag.kind {
+        DragKind::PendingNewSel => {
+            let threshold = 4.0 * s.drag.scale.max(1.0);
+            if dx > threshold || dy > threshold {
+                s.drag.moved = true;
+                s.drag.kind = DragKind::NewSel;
+                s.doc.sel = Some(Selection {
+                    x0: s.drag.anchor.0,
+                    y0: s.drag.anchor.1,
+                    x1: x,
+                    y1: y,
+                });
+                s.doc.active = None;
+            }
+        }
         DragKind::NewSel => {
             if let Some(sel) = s.doc.sel.as_mut() {
                 sel.x1 = x;
@@ -667,18 +667,40 @@ fn on_drag_update(s: &mut Session, gx: f64, gy: f64) {
 }
 
 fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
-    let kind = s.drag.kind;
-    if kind == DragKind::Toolbar {
+    if s.drag.kind == DragKind::Toolbar {
         s.drag.kind = DragKind::None;
         s.drag.moved = false;
         return;
     }
-    if kind != DragKind::None {
+    if s.drag.kind != DragKind::None {
         on_drag_update(s, gx, gy);
     }
+    // on_drag_update 可能把 PendingNewSel 推进成 NewSel，这里再读取最终 kind
+    let kind = s.drag.kind;
     s.drag.kind = DragKind::None;
 
     match kind {
+        DragKind::PendingNewSel => {
+            if s.drag.saved_sel.is_none() {
+                let hover = s
+                    .doc
+                    .hover
+                    .filter(|r| r.contains(gx, gy))
+                    .or_else(|| s.doc.window_at(gx, gy));
+                if let Some(r) = hover {
+                    s.doc.sel = Some(Selection {
+                        x0: r.x0,
+                        y0: r.y0,
+                        x1: r.x1,
+                        y1: r.y1,
+                    });
+                    s.doc.strokes.clear();
+                    s.doc.redo.clear();
+                    s.doc.next_number = 1;
+                    s.doc.hover = None;
+                }
+            }
+        }
         DragKind::NewSel => {
             let keep = s
                 .doc
@@ -692,7 +714,11 @@ fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
                 s.doc.active = None;
                 s.doc.hover = None;
             } else {
-                let hover = s.doc.hover.filter(|r| r.contains(gx, gy));
+                let hover = s
+                    .doc
+                    .hover
+                    .filter(|r| r.contains(gx, gy))
+                    .or_else(|| s.doc.window_at(gx, gy));
                 s.doc.sel = s.drag.saved_sel;
                 s.doc.strokes.truncate(s.drag.saved_strokes);
                 s.doc.next_number = s.drag.saved_number;
@@ -1121,6 +1147,9 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
         }
         x if x == VK_DELETE.0 || x == VK_BACK.0 => {
             s.doc.clear_all();
+            if let Some((_, gx, gy)) = s.pointer_at {
+                s.doc.hover = s.doc.window_at(gx, gy);
+            }
             true
         }
         x if x == VK_LEFT.0 || x == VK_RIGHT.0 || x == VK_UP.0 || x == VK_DOWN.0 => {
@@ -1379,8 +1408,11 @@ unsafe extern "system" fn wnd_proc(
 
                 let mut need_redraw = false;
                 if s.drag.kind != DragKind::None {
+                    let prev = s.drag.kind;
                     on_drag_update(&mut s, gx, gy);
-                    need_redraw = true;
+                    if !(prev == DragKind::PendingNewSel && s.drag.kind == DragKind::PendingNewSel) {
+                        need_redraw = true;
+                    }
                 } else {
                     let new_hover_ui =
                         active_toolbar_for(&s, idx).and_then(|tb| tb.hit_test(lx, ly));
@@ -1428,6 +1460,9 @@ unsafe extern "system" fn wnd_proc(
                     cancel_text(&mut s);
                     s.palette_open = false;
                     s.doc.clear_all();
+                    if let Some((_, gx, gy)) = s.pointer_at {
+                        s.doc.hover = s.doc.window_at(gx, gy);
+                    }
                     invalidate_all(&s);
                 } else {
                     close_all(&mut s, 0);
@@ -1715,8 +1750,12 @@ pub fn run(opts: Options) -> i32 {
     let mut focus_idx = 0usize;
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-        if let Some(idx) = sess.borrow().doc.out_at(f64::from(pt.x), f64::from(pt.y)) {
+        let (gx, gy) = (f64::from(pt.x), f64::from(pt.y));
+        let mut s = sess.borrow_mut();
+        if let Some(idx) = s.doc.out_at(gx, gy) {
             focus_idx = idx;
+            s.pointer_at = Some((idx, gx, gy));
+            s.doc.hover = s.doc.window_at(gx, gy);
         }
     }
 
@@ -1820,4 +1859,153 @@ pub fn run(opts: Options) -> i32 {
         }
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Rect;
+
+    fn make_session(scale: f64, windows: Vec<Rect>) -> Session {
+        let out = WinOutput {
+            name: "DISPLAY1".into(),
+            device_name: "\\\\.\\DISPLAY1".into(),
+            origin: (0.0, 0.0),
+            size: (1920.0, 1080.0),
+            dpi_scale: scale,
+            phys_bgra: Vec::new(),
+            phys_w: 1920,
+            phys_h: 1080,
+            windows,
+            mosaic_data: None,
+        };
+        let doc = WinDoc::new(vec![out], String::new(), (1.0, 0.72, 0.55));
+        Session {
+            d2d: D2dResources::new().expect("d2d init"),
+            doc,
+            wins: Vec::new(),
+            drag: DragState::default(),
+            text_edit: None,
+            palette_open: false,
+            hovered_ui: None,
+            pointer_at: None,
+            last_click: None,
+            notify_hwnd: None,
+            show_notifications: false,
+            quitting: false,
+            exit_code: 0,
+            test_save_path: None,
+            test_copy: false,
+        }
+    }
+
+    #[test]
+    fn click_window_has_no_zero_selection_phase() {
+        let win = Rect {
+            x0: 100.0,
+            y0: 80.0,
+            x1: 900.0,
+            y1: 700.0,
+        };
+        let mut s = make_session(1.5, vec![win]);
+        s.doc.hover = Some(win);
+
+        // 按下时不创建 0x0 选区，悬停窗口保持高亮
+        on_drag_begin(&mut s, 0, 300.0, 300.0);
+        assert_eq!(s.drag.kind, DragKind::PendingNewSel);
+        assert_eq!(s.doc.sel, None);
+        assert_eq!(s.doc.hover, Some(win));
+
+        // 轻微抖动（<= 4 * 1.5 = 6px）仍停留在单击状态，不闪烁 0x0 / 微小选框
+        on_drag_update(&mut s, 304.0, 302.0);
+        assert_eq!(s.drag.kind, DragKind::PendingNewSel);
+        assert_eq!(s.doc.sel, None);
+        assert!(!s.drag.moved);
+
+        // 松手直接选中整个窗口
+        on_drag_end(&mut s, 0, 304.0, 302.0);
+        assert_eq!(
+            s.doc.sel,
+            Some(Selection {
+                x0: win.x0,
+                y0: win.y0,
+                x1: win.x1,
+                y1: win.y1,
+            })
+        );
+        assert_eq!(s.doc.hover, None);
+    }
+
+    #[test]
+    fn drag_inside_hovered_window_creates_custom_selection() {
+        let win = Rect {
+            x0: 100.0,
+            y0: 80.0,
+            x1: 900.0,
+            y1: 700.0,
+        };
+        let mut s = make_session(1.0, vec![win]);
+        s.doc.hover = Some(win);
+
+        on_drag_begin(&mut s, 0, 200.0, 200.0);
+        assert_eq!(s.doc.sel, None);
+
+        on_drag_update(&mut s, 450.0, 360.0);
+        assert_eq!(s.drag.kind, DragKind::NewSel);
+        assert_eq!(
+            s.doc.sel,
+            Some(Selection {
+                x0: 200.0,
+                y0: 200.0,
+                x1: 450.0,
+                y1: 360.0,
+            })
+        );
+
+        on_drag_end(&mut s, 0, 450.0, 360.0);
+        assert_eq!(
+            s.doc.sel,
+            Some(Selection {
+                x0: 200.0,
+                y0: 200.0,
+                x1: 450.0,
+                y1: 360.0,
+            })
+        );
+    }
+
+    #[test]
+    fn fast_drag_without_mousemove_still_selects_box() {
+        let mut s = make_session(1.0, Vec::new());
+        on_drag_begin(&mut s, 0, 100.0, 100.0);
+        on_drag_end(&mut s, 0, 320.0, 260.0);
+        assert_eq!(
+            s.doc.sel,
+            Some(Selection {
+                x0: 100.0,
+                y0: 100.0,
+                x1: 320.0,
+                y1: 260.0,
+            })
+        );
+    }
+
+    #[test]
+    fn click_outside_existing_selection_keeps_it_without_flicker() {
+        let existing = Selection {
+            x0: 100.0,
+            y0: 100.0,
+            x1: 400.0,
+            y1: 300.0,
+        };
+        let mut s = make_session(1.0, Vec::new());
+        s.doc.sel = Some(existing);
+
+        on_drag_begin(&mut s, 0, 600.0, 600.0);
+        assert_eq!(s.drag.kind, DragKind::PendingNewSel);
+        assert_eq!(s.doc.sel, Some(existing));
+
+        on_drag_end(&mut s, 0, 601.0, 601.0);
+        assert_eq!(s.doc.sel, Some(existing));
+    }
 }
