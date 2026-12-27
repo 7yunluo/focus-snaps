@@ -55,9 +55,10 @@ use crate::model::{
 use crate::win::capture::{self, MonitorInfo};
 use crate::win::export;
 use crate::win::paint::{
-    make_bitmap, measure_text, paint_monitor, D2dResources, TextEditState, WinDoc, WinOutput,
+    make_bitmap, measure_text, paint_monitor, D2dResources, RecordUiOverlay, TextEditState,
+    WinDoc, WinOutput,
 };
-use crate::win::record::RecordRegion;
+use crate::win::record::{RecordRegion, WindowTrack};
 use crate::win::ui::{compute_layout, compute_record_layout, ToolbarLayout, UiHit};
 use crate::win::util::{
     create_app_icon, default_save_dir, detach_own_console_if_standalone, log_export, trace, wide,
@@ -156,6 +157,8 @@ struct Session {
     test_copy: bool,
     record_mode: bool,
     record_spec: String,
+    record_window: Option<(isize, crate::model::Rect, bool)>,
+    record_follow_enabled: bool,
     picked_region: Option<RecordRegion>,
 }
 
@@ -202,6 +205,7 @@ fn active_toolbar_for(s: &Session, idx: usize) -> Option<ToolbarLayout> {
             out.dpi_scale,
             manual,
             &s.record_spec,
+            s.record_window.is_some(),
         ))
     } else {
         Some(compute_layout(
@@ -355,6 +359,35 @@ fn ensure_selection(s: &mut Session, idx: usize) {
     }
 }
 
+fn hwnd_for_rect(doc: &WinDoc, target: crate::model::Rect) -> Option<isize> {
+    for o in &doc.outs {
+        for (i, w) in o.windows.iter().enumerate() {
+            if (w.x0 - target.x0).abs() < 0.5
+                && (w.y0 - target.y0).abs() < 0.5
+                && (w.x1 - target.x1).abs() < 0.5
+                && (w.y1 - target.y1).abs() < 0.5
+            {
+                if let Some(&h) = o.window_hwnds.get(i) {
+                    if h != 0 {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn refresh_record_window_from_sel(s: &mut Session) {
+    if !s.record_mode {
+        return;
+    }
+    s.record_window = s
+        .doc
+        .sel
+        .and_then(|sel| s.doc.infer_window_track(sel.normalized()));
+}
+
 fn region_from_selection(s: &Session, sel: Selection, fallback_idx: usize) -> Option<RecordRegion> {
     let (x0, y0, x1, y1) = sel.normalized();
     let w = (x1 - x0).round();
@@ -370,12 +403,34 @@ fn region_from_selection(s: &Session, sel: Selection, fallback_idx: usize) -> Op
         .and_then(|i| s.doc.outs.get(i))
         .map(|o| o.dpi_scale)
         .unwrap_or(1.0);
+    let track = if s.record_follow_enabled {
+        s.record_window.map(|(hwnd, win_rect, full_window)| {
+            if full_window {
+                WindowTrack {
+                    hwnd,
+                    offset_x: 0,
+                    offset_y: 0,
+                    full_window: true,
+                }
+            } else {
+                WindowTrack {
+                    hwnd,
+                    offset_x: (x0 - win_rect.x0).round() as i32,
+                    offset_y: (y0 - win_rect.y0).round() as i32,
+                    full_window: false,
+                }
+            }
+        })
+    } else {
+        None
+    };
     Some(RecordRegion {
         x: x0.round() as i32,
         y: y0.round() as i32,
         width: w as u32,
         height: h as u32,
         scale,
+        track,
     })
 }
 
@@ -387,6 +442,7 @@ fn region_from_monitor(s: &Session, idx: usize) -> Option<RecordRegion> {
         width: o.phys_w,
         height: o.phys_h,
         scale: o.dpi_scale,
+        track: None,
     })
 }
 
@@ -756,12 +812,16 @@ fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
     match kind {
         DragKind::PendingNewSel => {
             if s.drag.saved_sel.is_none() {
-                let hover = s
+                let hover_pair = s
                     .doc
                     .hover
                     .filter(|r| r.contains(gx, gy))
-                    .or_else(|| s.doc.window_at(gx, gy));
-                if let Some(r) = hover {
+                    .map(|r| {
+                        let hwnd = hwnd_for_rect(&s.doc, r);
+                        (r, hwnd)
+                    })
+                    .or_else(|| s.doc.window_with_hwnd_at(gx, gy));
+                if let Some((r, hwnd)) = hover_pair {
                     s.doc.sel = Some(Selection {
                         x0: r.x0,
                         y0: r.y0,
@@ -772,6 +832,10 @@ fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
                     s.doc.redo.clear();
                     s.doc.next_number = 1;
                     s.doc.hover = None;
+                    if s.record_mode {
+                        s.record_window = hwnd.map(|h| (h, r, true));
+                        s.record_follow_enabled = true;
+                    }
                 }
             }
         }
@@ -787,17 +851,25 @@ fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
                 s.doc.next_number = 1;
                 s.doc.active = None;
                 s.doc.hover = None;
+                if s.record_mode {
+                    s.record_follow_enabled = true;
+                    refresh_record_window_from_sel(s);
+                }
             } else {
-                let hover = s
+                let hover_pair = s
                     .doc
                     .hover
                     .filter(|r| r.contains(gx, gy))
-                    .or_else(|| s.doc.window_at(gx, gy));
+                    .map(|r| {
+                        let hwnd = hwnd_for_rect(&s.doc, r);
+                        (r, hwnd)
+                    })
+                    .or_else(|| s.doc.window_with_hwnd_at(gx, gy));
                 s.doc.sel = s.drag.saved_sel;
                 s.doc.strokes.truncate(s.drag.saved_strokes);
                 s.doc.next_number = s.drag.saved_number;
                 if s.drag.saved_sel.is_none() {
-                    if let Some(r) = hover {
+                    if let Some((r, hwnd)) = hover_pair {
                         s.doc.sel = Some(Selection {
                             x0: r.x0,
                             y0: r.y0,
@@ -808,6 +880,10 @@ fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
                         s.doc.redo.clear();
                         s.doc.next_number = 1;
                         s.doc.hover = None;
+                        if s.record_mode {
+                            s.record_window = hwnd.map(|h| (h, r, true));
+                            s.record_follow_enabled = true;
+                        }
                     }
                 }
             }
@@ -821,8 +897,12 @@ fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
                     s.doc.sel = Some(Selection { x0, y0, x1, y1 });
                 }
             }
+            refresh_record_window_from_sel(s);
         }
-        DragKind::Move | DragKind::MoveText => {}
+        DragKind::Move => {
+            refresh_record_window_from_sel(s);
+        }
+        DragKind::MoveText => {}
         DragKind::Draw => {
             if let Some(mut a) = s.doc.active.take() {
                 let moved = if a.tool.is_freehand() {
@@ -1001,6 +1081,12 @@ fn handle_ui_hit(s: &mut Session, idx: usize, hit: UiHit, tb: &ToolbarLayout, gx
             s.picked_region = None;
             close_all(s, 0);
             false
+        }
+        UiHit::RecordFollow => {
+            if s.record_window.is_some() {
+                s.record_follow_enabled = !s.record_follow_enabled;
+            }
+            true
         }
         UiHit::RecordStart => {
             confirm_record_selection(s, idx);
@@ -1204,6 +1290,7 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
                         x1: r.2,
                         y1: r.3,
                     });
+                    s.record_window = None;
                 }
                 return true;
             }
@@ -1239,6 +1326,7 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
         }
         x if x == VK_DELETE.0 || x == VK_BACK.0 => {
             s.doc.clear_all();
+            s.record_window = None;
             if let Some((_, gx, gy)) = s.pointer_at {
                 s.doc.hover = s.doc.window_at(gx, gy);
             }
@@ -1267,6 +1355,7 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
                     x1: nx0 + (x1 - x0),
                     y1: ny0 + (y1 - y0),
                 });
+                refresh_record_window_from_sel(s);
                 return true;
             }
             false
@@ -1398,10 +1487,19 @@ unsafe extern "system" fn wnd_proc(
                             text_edit,
                             record_mode,
                             record_spec,
+                            record_window,
+                            record_follow_enabled,
                             ..
                         } = &mut *s;
-                        let rec_spec_opt = if *record_mode {
-                            Some(record_spec.as_str())
+                        let rec_ui_opt = if *record_mode {
+                            Some(RecordUiOverlay {
+                                spec: record_spec.as_str(),
+                                follow_window: if record_window.is_some() {
+                                    Some(*record_follow_enabled)
+                                } else {
+                                    None
+                                },
+                            })
                         } else {
                             None
                         };
@@ -1419,7 +1517,7 @@ unsafe extern "system" fn wnd_proc(
                             tb.as_ref(),
                             hovered,
                             show_hint,
-                            rec_spec_opt,
+                            rec_ui_opt,
                             &mut |oidx, out| {
                                 if let Some(ref entry) = cache[oidx] {
                                     return Some(entry.clone());
@@ -1563,6 +1661,7 @@ unsafe extern "system" fn wnd_proc(
                     cancel_text(&mut s);
                     s.palette_open = false;
                     s.doc.clear_all();
+                    s.record_window = None;
                     if let Some((_, gx, gy)) = s.pointer_at {
                         s.doc.hover = s.doc.window_at(gx, gy);
                     }
@@ -1789,7 +1888,9 @@ fn run_session(opts: Options, record_mode: bool, record_spec: String) -> (i32, O
     for (mon, cap_res) in targets.iter().zip(captures.into_iter()) {
         match cap_res {
             Ok(cap) => {
-                let windows = win_detect::detect_for_monitor(mon, my_pid);
+                let detected = win_detect::detect_windows_for_monitor(mon, my_pid);
+                let windows: Vec<_> = detected.iter().map(|d| d.rect).collect();
+                let window_hwnds: Vec<_> = detected.iter().map(|d| d.hwnd).collect();
                 outs.push(WinOutput {
                     name: mon.name.clone(),
                     device_name: mon.device_name.clone(),
@@ -1800,6 +1901,7 @@ fn run_session(opts: Options, record_mode: bool, record_spec: String) -> (i32, O
                     phys_w: cap.width,
                     phys_h: cap.height,
                     windows,
+                    window_hwnds,
                     mosaic_data: None,
                 });
             }
@@ -1858,6 +1960,8 @@ fn run_session(opts: Options, record_mode: bool, record_spec: String) -> (i32, O
         test_copy,
         record_mode,
         record_spec,
+        record_window: None,
+        record_follow_enabled: true,
         picked_region: None,
     }));
 
@@ -2012,6 +2116,7 @@ mod tests {
             phys_w: 1920,
             phys_h: 1080,
             windows,
+            window_hwnds: Vec::new(),
             mosaic_data: None,
         };
         let doc = WinDoc::new(vec![out], String::new(), (1.0, 0.72, 0.55));
@@ -2033,6 +2138,8 @@ mod tests {
             test_copy: false,
             record_mode: false,
             record_spec: String::new(),
+            record_window: None,
+            record_follow_enabled: true,
             picked_region: None,
         }
     }
@@ -2166,6 +2273,7 @@ mod tests {
             phys_w: 2560,
             phys_h: 1440,
             windows: Vec::new(),
+            window_hwnds: Vec::new(),
             mosaic_data: None,
         });
 

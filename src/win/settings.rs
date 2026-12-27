@@ -64,6 +64,7 @@ const ID_CHK_CURSOR: usize = 208;
 const ID_CHK_NOTIFY: usize = 209;
 const ID_CHK_AUTOSTART: usize = 210;
 const ID_CHK_REC_CURSOR: usize = 219;
+const ID_CHK_REC_HIDE_HUD: usize = 220;
 const ID_RESET: usize = 211;
 const ID_OK: usize = 212;
 const ID_CANCEL: usize = 213;
@@ -103,6 +104,7 @@ struct SettingsState {
     combo_quality: HWND,
     edit_rec_dir: HWND,
     chk_rec_cursor: HWND,
+    chk_rec_hide_hud: HWND,
     chk_autostart: HWND,
     status_label: HWND,
     status_is_error: bool,
@@ -524,6 +526,7 @@ fn collect_form(st: &SettingsState) -> Result<(Config, bool), String> {
         record_fps: RECORD_FPS_OPTIONS[fps_idx],
         record_quality: RecordQuality::ALL[q_idx],
         record_cursor: is_checked(st.chk_rec_cursor),
+        record_hide_hud: is_checked(st.chk_rec_hide_hud),
     };
     let autostart = is_checked(st.chk_autostart);
     Ok((cfg, autostart))
@@ -670,6 +673,7 @@ unsafe extern "system" fn settings_proc(
                     }
                     set_window_text(st.edit_rec_dir, &def.record_save_dir);
                     set_checked(st.chk_rec_cursor, def.record_cursor);
+                    set_checked(st.chk_rec_hide_hud, def.record_hide_hud);
                     set_checked(st.chk_autostart, false);
                     set_status(st, "已填入默认设置，点击「确定」或「应用」生效", false);
                 }
@@ -805,13 +809,12 @@ fn create_hotkey_box(
 
 /// 关闭已打开的设置窗口（退出托盘时调用）
 pub fn close_if_open() {
-    ACTIVE_SETTINGS.with(|slot| {
-        if let Some(hwnd) = *slot.borrow() {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+    let hwnd = ACTIVE_SETTINGS.with(|slot| *slot.borrow());
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
-    });
+    }
 }
 
 /// 打开设置窗口（若已打开则置前激活）
@@ -1438,12 +1441,28 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         0,
         pad + px(14),
         px(450),
-        px(260),
+        px(200),
         px(22),
         ID_CHK_REC_CURSOR,
         font,
     );
     set_checked(chk_rec_cursor, current.record_cursor);
+
+    let chk_rec_hide_hud = create_child(
+        hinst,
+        hwnd,
+        "BUTTON",
+        "从录屏画面隐藏控制条（仅物理屏）",
+        base_chk,
+        0,
+        pad + px(224),
+        px(450),
+        cw - px(238),
+        px(22),
+        ID_CHK_REC_HIDE_HUD,
+        font,
+    );
+    set_checked(chk_rec_hide_hud, current.record_hide_hud);
 
     // 分组 4：系统集成
     let _g4 = create_child(
@@ -1571,6 +1590,7 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         combo_quality,
         edit_rec_dir,
         chk_rec_cursor,
+        chk_rec_hide_hud,
         chk_autostart,
         status_label,
         status_is_error: false,

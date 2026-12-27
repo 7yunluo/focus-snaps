@@ -205,6 +205,8 @@ pub struct WinOutput {
     pub phys_w: u32,
     pub phys_h: u32,
     pub windows: Vec<Rect>,
+    /// 与 windows 索引一一对应的原生 HWND（0 表示未知/占位）
+    pub window_hwnds: Vec<isize>,
     /// 懒计算的块平均图 (bgra, cols, rows, grid_origin, block_px)
     pub mosaic_data: Option<(Vec<u8>, u32, u32, (f64, f64), f64)>,
 }
@@ -343,23 +345,73 @@ impl WinDoc {
     }
 
     pub fn window_at(&self, x: f64, y: f64) -> Option<Rect> {
-        self.outs
-            .iter()
-            .flat_map(|o| o.windows.iter())
-            .find(|r| r.contains(x, y))
-            .copied()
-            .or_else(|| {
-                // 指向非窗口区域时，回退到光标所在显示器整屏
-                self.out_at(x, y).map(|i| {
-                    let r = self.outs[i].rect();
-                    Rect {
-                        x0: r.0,
-                        y0: r.1,
-                        x1: r.2,
-                        y1: r.3,
-                    }
-                })
-            })
+        self.window_with_hwnd_at(x, y).map(|(r, _)| r)
+    }
+
+    /// 返回命中点处的窗口矩形与原生 HWND（回退到显示器整屏时 HWND 为 None）
+    pub fn window_with_hwnd_at(&self, x: f64, y: f64) -> Option<(Rect, Option<isize>)> {
+        for o in &self.outs {
+            if let Some(i) = o.windows.iter().position(|r| r.contains(x, y)) {
+                let r = o.windows[i];
+                let hwnd = o.window_hwnds.get(i).copied().filter(|&h| h != 0);
+                return Some((r, hwnd));
+            }
+        }
+        // 指向非窗口区域时，回退到光标所在显示器整屏
+        self.out_at(x, y).map(|i| {
+            let r = self.outs[i].rect();
+            (
+                Rect {
+                    x0: r.0,
+                    y0: r.1,
+                    x1: r.2,
+                    y1: r.3,
+                },
+                None,
+            )
+        })
+    }
+
+    /// 根据选区推断可跟随录制的窗口：返回 Some((hwnd, win_rect, full_window))
+    pub fn infer_window_track(&self, sel: Rect4) -> Option<(isize, Rect, bool)> {
+        let sel_area = (sel.2 - sel.0).max(0.0) * (sel.3 - sel.1).max(0.0);
+        if sel_area < 4.0 {
+            return None;
+        }
+        let mut best_inside: Option<(isize, Rect)> = None;
+        for o in &self.outs {
+            let mon_area = (o.size.0 * o.size.1).max(1.0);
+            for (i, w) in o.windows.iter().enumerate() {
+                let Some(&hwnd) = o.window_hwnds.get(i) else {
+                    continue;
+                };
+                if hwnd == 0 || crate::win::windows::is_window_maximized(hwnd) {
+                    continue;
+                }
+                let wr = (w.x0, w.y0, w.x1, w.y1);
+                let win_area = (w.width() * w.height()).max(1.0);
+                let Some(inter) = intersect(sel, wr) else {
+                    continue;
+                };
+                let inter_area = (inter.2 - inter.0) * (inter.3 - inter.1);
+                let union_area = sel_area + win_area - inter_area;
+                let iou = if union_area > 0.0 {
+                    inter_area / union_area
+                } else {
+                    0.0
+                };
+                if iou >= 0.85 {
+                    return Some((hwnd, *w, true));
+                }
+                if best_inside.is_none()
+                    && win_area < 0.92 * mon_area
+                    && inter_area / sel_area >= 0.95
+                {
+                    best_inside = Some((hwnd, *w));
+                }
+            }
+        }
+        best_inside.map(|(hwnd, w)| (hwnd, w, false))
     }
 
     pub fn text_box(&self, i: usize) -> Option<Rect4> {
@@ -819,6 +871,14 @@ fn fill_poly(
     }
 }
 
+/// 录屏选区模式的工具条附加信息
+#[derive(Clone, Copy)]
+pub struct RecordUiOverlay<'a> {
+    pub spec: &'a str,
+    /// Some(true)=跟随窗口开启，Some(false)=固定区域，None=无绑定窗口
+    pub follow_window: Option<bool>,
+}
+
 /// 绘制整块显示器浮层（屏幕底图 + 压暗/亮洞 + 悬停窗口 + 标注 + 就地文字 + 选区边框/手柄/尺寸徽标 + 工具条/调色板）
 #[allow(clippy::too_many_arguments)]
 pub fn paint_monitor(
@@ -831,7 +891,7 @@ pub fn paint_monitor(
     toolbar: Option<&ToolbarLayout>,
     hovered_ui: Option<UiHit>,
     show_hint: bool,
-    record_spec: Option<&str>,
+    record_ui: Option<RecordUiOverlay<'_>>,
     lookup_mosaic: &mut dyn FnMut(usize, &mut WinOutput) -> Option<(ID2D1Bitmap, (f64, f64), f64)>,
 ) {
     let (origin, size, scale, out_rect) = {
@@ -957,11 +1017,11 @@ pub fn paint_monitor(
     }
 
     if sel.is_none() && show_hint {
-        draw_hint(rt, d2d, size, scale, record_spec.is_some());
+        draw_hint(rt, d2d, size, scale, record_ui.is_some());
     }
 
     if let Some(tb) = toolbar {
-        draw_toolbar(rt, d2d, tb, doc, hovered_ui, accent, record_spec);
+        draw_toolbar(rt, d2d, tb, doc, hovered_ui, accent, record_ui);
     }
 }
 
@@ -1246,7 +1306,7 @@ fn draw_toolbar(
     doc: &WinDoc,
     hovered: Option<UiHit>,
     accent: (f64, f64, f64),
-    record_spec: Option<&str>,
+    record_ui: Option<RecordUiOverlay<'_>>,
 ) {
     let s = tb.scale;
     let bg_color = (24.0 / 255.0, 19.0 / 255.0, 16.0 / 255.0);
@@ -1296,7 +1356,10 @@ fn draw_toolbar(
                 unsafe { rt.FillRoundedRectangle(&rr, &b) };
             }
         } else if is_hover
-            && !matches!(item.hit, UiHit::WidthValue | UiHit::RecordSpec | UiHit::RecordStart)
+            && !matches!(
+                item.hit,
+                UiHit::WidthValue | UiHit::RecordSpec | UiHit::RecordStart | UiHit::RecordFollow
+            )
         {
             if let Some(b) = brush(rt, accent, 0.16) {
                 let rr = D2D1_ROUNDED_RECT {
@@ -1360,10 +1423,32 @@ fn draw_toolbar(
             UiHit::Save => draw_centered_text(rt, d2d, "保存", r, 12.0 * s, fg_color),
             UiHit::Cancel => draw_centered_text(rt, d2d, "取消", r, 12.0 * s, fg_color),
             UiHit::RecordSpec => {
-                if let Some(spec) = record_spec {
+                if let Some(rec) = record_ui {
                     let muted = (0.76, 0.72, 0.70);
-                    draw_centered_text(rt, d2d, spec, r, 11.5 * s, muted);
+                    draw_centered_text(rt, d2d, rec.spec, r, 11.5 * s, muted);
                 }
+            }
+            UiHit::RecordFollow => {
+                let on = record_ui.and_then(|u| u.follow_window).unwrap_or(false);
+                let fill_alpha = if on {
+                    if is_hover { 0.42 } else { 0.30 }
+                } else if is_hover {
+                    0.20
+                } else {
+                    0.08
+                };
+                let fill_col = if on { accent } else { (1.0, 1.0, 1.0) };
+                if let Some(fb) = brush(rt, fill_col, fill_alpha) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(r.0, r.1, r.2, r.3),
+                        radiusX: (7.0 * s) as f32,
+                        radiusY: (7.0 * s) as f32,
+                    };
+                    unsafe { rt.FillRoundedRectangle(&rr, &fb) };
+                }
+                let text = if on { "跟随窗口" } else { "固定区域" };
+                let tcol = if on { light_accent } else { fg_color };
+                draw_centered_text(rt, d2d, text, r, 11.5 * s, tcol);
             }
             UiHit::RecordStart => {
                 let rec_col = if is_hover {
@@ -1583,5 +1668,65 @@ fn draw_tooltip(
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_doc(windows: Vec<(Rect, isize)>) -> WinDoc {
+        let out = WinOutput {
+            name: "DISPLAY1".into(),
+            device_name: "\\\\.\\DISPLAY1".into(),
+            origin: (0.0, 0.0),
+            size: (1920.0, 1080.0),
+            dpi_scale: 1.0,
+            phys_bgra: Vec::new(),
+            phys_w: 1920,
+            phys_h: 1080,
+            window_hwnds: windows.iter().map(|(_, h)| *h).collect(),
+            windows: windows.into_iter().map(|(r, _)| r).collect(),
+            mosaic_data: None,
+        };
+        WinDoc::new(vec![out], String::new(), (1.0, 0.72, 0.55))
+    }
+
+    #[test]
+    fn infer_window_track_matches_full_and_sub_region() {
+        let win = Rect {
+            x0: 100.0,
+            y0: 100.0,
+            x1: 900.0,
+            y1: 700.0,
+        };
+        let doc = make_doc(vec![(win, 0x1234)]);
+
+        // 几乎贴合窗口 -> 整窗口跟随
+        assert_eq!(
+            doc.infer_window_track((102.0, 98.0, 898.0, 702.0)),
+            Some((0x1234, win, true))
+        );
+
+        // 落在窗口内部 -> 子区域偏移跟随
+        assert_eq!(
+            doc.infer_window_track((200.0, 200.0, 500.0, 450.0)),
+            Some((0x1234, win, false))
+        );
+
+        // 横跨窗口外 -> 固定区域
+        assert_eq!(doc.infer_window_track((50.0, 200.0, 500.0, 450.0)), None);
+    }
+
+    #[test]
+    fn infer_window_track_ignores_near_fullscreen_window_for_sub_region() {
+        let full_win = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1920.0,
+            y1: 1050.0,
+        };
+        let doc = make_doc(vec![(full_win, 0x5678)]);
+        assert_eq!(doc.infer_window_track((200.0, 200.0, 600.0, 500.0)), None);
     }
 }

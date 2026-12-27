@@ -252,7 +252,7 @@ fn hotkey_suffix(spec: &str) -> String {
 }
 
 fn start_recording_session(shared: &SharedTray, region: RecordRegion) {
-    let (hwnd, spec, show_notifications) = {
+    let (hwnd, spec, show_notifications, hide_from_capture) = {
         let st = shared.borrow();
         if st.recording.is_some() {
             return;
@@ -265,9 +265,19 @@ fn start_recording_session(shared: &SharedTray, region: RecordRegion) {
             save_dir: st.config.effective_record_dir(),
             output_path: None,
         };
-        (st.hwnd, spec, st.config.show_notifications)
+        (
+            st.hwnd,
+            spec,
+            st.config.show_notifications,
+            st.config.record_hide_hud,
+        )
     };
-    match RecordingSessionUi::start(region, spec, Some((hwnd.0 as isize, WM_RECORD_DONE))) {
+    match RecordingSessionUi::start(
+        region,
+        spec,
+        Some((hwnd.0 as isize, WM_RECORD_DONE)),
+        hide_from_capture,
+    ) {
         Ok(ui) => {
             let mut st = shared.borrow_mut();
             st.recording = Some(ui);
@@ -347,6 +357,7 @@ fn trigger_record_full(shared: &SharedTray) {
         width: mon.width,
         height: mon.height,
         scale: mon.scale,
+        track: None,
     };
     start_recording_session(shared, region);
 }

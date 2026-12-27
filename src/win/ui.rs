@@ -19,6 +19,7 @@ pub enum UiHit {
     Save,
     Cancel,
     RecordSpec,
+    RecordFollow,
     RecordStart,
     RecordFull,
     Swatch(usize),
@@ -85,6 +86,7 @@ pub fn tooltip_for(hit: UiHit) -> Option<String> {
         UiHit::Save => Some("保存到图片目录（Ctrl+S）".into()),
         UiHit::Cancel => Some("退出（Esc）".into()),
         UiHit::RecordSpec => Some("当前录屏规格（可在托盘「设置...」中修改）".into()),
+        UiHit::RecordFollow => Some("点击切换「跟随窗口移动」或「固定屏幕区域」".into()),
         UiHit::RecordStart => Some("开始录制选区（回车/空格/双击）".into()),
         UiHit::RecordFull => Some("直接录制整块显示器".into()),
         UiHit::Swatch(i) => PALETTE.get(i).map(|(_, hex)| (*hex).to_string()),
@@ -258,13 +260,14 @@ pub fn compute_layout(
     }
 }
 
-/// 录屏选区模式下的单行紧凑控制条：[⠿ 把手] [规格标签] [● 开始录制] [全屏录制] [取消]
+/// 录屏选区模式下的单行紧凑控制条：[⠿ 把手] [规格标签] [跟随窗口/固定区域] [● 开始录制] [全屏录制] [取消]
 pub fn compute_record_layout(
     sel_local: Rect4,
     area: (f64, f64),
     scale: f64,
     manual: Option<(f64, f64)>,
     spec_text: &str,
+    has_window_target: bool,
 ) -> ToolbarLayout {
     let s = scale.max(0.75);
     let pad = 6.0 * s;
@@ -273,11 +276,14 @@ pub fn compute_record_layout(
     let grip_w = 18.0 * s;
     let char_count = spec_text.chars().count() as f64;
     let spec_w = (char_count * 7.8 * s + 16.0 * s).clamp(96.0 * s, 210.0 * s);
+    let follow_w = if has_window_target { 68.0 * s } else { 0.0 };
+    let follow_extra = if has_window_target { follow_w + gap } else { 0.0 };
     let start_w = 88.0 * s;
     let full_w = 68.0 * s;
     let cancel_w = 46.0 * s;
 
-    let bar_w = pad * 2.0 + grip_w + gap + spec_w + gap + start_w + gap + full_w + gap + cancel_w;
+    let bar_w =
+        pad * 2.0 + grip_w + gap + spec_w + gap + follow_extra + start_w + gap + full_w + gap + cancel_w;
     let bar_h = pad * 2.0 + btn_h;
 
     let (bx, by) = if let Some((mx, my)) = manual {
@@ -288,14 +294,12 @@ pub fn compute_record_layout(
     } else {
         let m = 10.0 * s;
         let edge = 8.0 * s;
-        let (sx0, sy0, sx1, sy1) = sel_local;
+        let (sx0, _sy0, sx1, sy1) = sel_local;
         let x = ((sx0 + sx1) / 2.0 - bar_w / 2.0).clamp(edge, (area.0 - bar_w - edge).max(edge));
         let y = if sy1 + m + bar_h <= area.1 - edge {
             sy1 + m
-        } else if sy0 - m - bar_h >= 4.0 * s {
-            sy0 - m - bar_h
         } else {
-            (sy1 - bar_h - m).max(edge)
+            (sy1.min(area.1) - bar_h - m).max(edge)
         };
         (
             x.clamp(0.0, (area.0 - bar_w).max(0.0)),
@@ -303,7 +307,7 @@ pub fn compute_record_layout(
         )
     };
 
-    let mut items = Vec::with_capacity(5);
+    let mut items = Vec::with_capacity(6);
     let mut x = bx + pad;
     let y = by + pad;
     items.push(HitItem {
@@ -316,6 +320,13 @@ pub fn compute_record_layout(
         hit: UiHit::RecordSpec,
     });
     x += spec_w + gap;
+    if has_window_target {
+        items.push(HitItem {
+            rect: (x, y, x + follow_w, y + btn_h),
+            hit: UiHit::RecordFollow,
+        });
+        x += follow_w + gap;
+    }
     items.push(HitItem {
         rect: (x, y, x + start_w, y + btn_h),
         hit: UiHit::RecordStart,

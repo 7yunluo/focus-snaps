@@ -287,6 +287,7 @@ fn cmd_record(argv: &[String]) -> i32 {
             width: w.round() as u32,
             height: h.round() as u32,
             scale: 1.0,
+            track: None,
         }
     } else if full_flag || output_opt.is_some() || duration.is_some() {
         let monitors = match capture::probe() {
@@ -325,6 +326,7 @@ fn cmd_record(argv: &[String]) -> i32 {
             width: mon.width,
             height: mon.height,
             scale: mon.scale,
+            track: None,
         }
     } else {
         let Some(picked) = overlay::pick_record_region(overlay::RecordPickOptions {
@@ -343,7 +345,7 @@ fn cmd_record(argv: &[String]) -> i32 {
             Ok(o) => o,
             Err(e) => RecordOutcome::Error(e),
         },
-        None => record_ui::run_standalone_session(region, spec),
+        None => record_ui::run_standalone_session(region, spec, cfg.record_hide_hud),
     };
 
     match outcome {

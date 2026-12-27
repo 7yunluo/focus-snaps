@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HALFTONE, HDC, SRCCOPY,
+    BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, SRCCOPY,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFSinkWriter, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
@@ -27,13 +27,26 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetCursorInfo, GetIconInfo, PostMessageW, CURSORINFO, CURSOR_SHOWING, DI_NORMAL,
-    ICONINFO,
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, PostMessageW, CURSORINFO,
+    CURSOR_SHOWING, DI_NORMAL, ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::model::unique_path_with_ext;
 use crate::win::config::{normalize_record_fps, RecordQuality, RecordResolution};
 use crate::win::util::{timestamp, wide};
+use crate::win::windows::{query_window_live_state, WindowLiveState};
+
+/// 窗口跟随录制绑定信息
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowTrack {
+    pub hwnd: isize,
+    /// 非整窗口跟随时的相对窗口左上角偏移（物理像素）
+    pub offset_x: i32,
+    pub offset_y: i32,
+    /// true = 跟随并录制整个窗口（随窗口缩放动态等比适配）
+    pub full_window: bool,
+}
 
 /// 虚拟桌面物理像素坐标系下的录制区域
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +56,7 @@ pub struct RecordRegion {
     pub width: u32,
     pub height: u32,
     pub scale: f64,
+    pub track: Option<WindowTrack>,
 }
 
 /// 录制规格参数
@@ -77,6 +91,12 @@ struct RecordControl {
     started: AtomicBool,
     finished: AtomicBool,
     elapsed_ms: AtomicU64,
+    live_x: AtomicI32,
+    live_y: AtomicI32,
+    live_w: AtomicU32,
+    live_h: AtomicU32,
+    target_minimized: AtomicBool,
+    tracking_window: bool,
     out_w: u32,
     out_h: u32,
     wake_lock: Mutex<u64>,
@@ -186,6 +206,23 @@ impl RecorderHandle {
         (self.ctrl.out_w, self.ctrl.out_h)
     }
 
+    pub fn live_rect(&self) -> (i32, i32, u32, u32) {
+        (
+            self.ctrl.live_x.load(Ordering::Relaxed),
+            self.ctrl.live_y.load(Ordering::Relaxed),
+            self.ctrl.live_w.load(Ordering::Relaxed),
+            self.ctrl.live_h.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn is_target_minimized(&self) -> bool {
+        self.ctrl.target_minimized.load(Ordering::Relaxed)
+    }
+
+    pub fn is_tracking_window(&self) -> bool {
+        self.ctrl.tracking_window
+    }
+
     pub fn join(mut self) -> RecordOutcome {
         match self.join.take() {
             Some(h) => h
@@ -213,54 +250,60 @@ pub fn bgra_to_nv12(bgra: &[u8], w: u32, h: u32, nv12_out: &mut Vec<u8>) {
 
     let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
     for by in (0..h).step_by(2) {
-        let row0 = by * stride;
-        let row1 = (by + 1) * stride;
-        let y_row0 = by * w;
-        let y_row1 = (by + 1) * w;
-        let uv_row = (by / 2) * w;
+        let src_r0 = &bgra[by * stride..(by + 1) * stride];
+        let src_r1 = &bgra[(by + 1) * stride..(by + 2) * stride];
+        let (y_r0, y_r1) = y_plane[by * w..(by + 2) * w].split_at_mut(w);
+        let uv_r = &mut uv_plane[(by / 2) * w..(by / 2 + 1) * w];
 
-        for bx in (0..w).step_by(2) {
-            let p00 = row0 + bx * 4;
-            let p01 = p00 + 4;
-            let p10 = row1 + bx * 4;
-            let p11 = p10 + 4;
+        for ((((s0, s1), yr0), yr1), uvr) in src_r0
+            .chunks_exact(8)
+            .zip(src_r1.chunks_exact(8))
+            .zip(y_r0.chunks_exact_mut(2))
+            .zip(y_r1.chunks_exact_mut(2))
+            .zip(uv_r.chunks_exact_mut(2))
+        {
+            let b00 = i32::from(s0[0]);
+            let g00 = i32::from(s0[1]);
+            let r00 = i32::from(s0[2]);
+            let b01 = i32::from(s0[4]);
+            let g01 = i32::from(s0[5]);
+            let r01 = i32::from(s0[6]);
+            let b10 = i32::from(s1[0]);
+            let g10 = i32::from(s1[1]);
+            let r10 = i32::from(s1[2]);
+            let b11 = i32::from(s1[4]);
+            let g11 = i32::from(s1[5]);
+            let r11 = i32::from(s1[6]);
 
-            let b00 = i32::from(bgra[p00]);
-            let g00 = i32::from(bgra[p00 + 1]);
-            let r00 = i32::from(bgra[p00 + 2]);
-
-            let b01 = i32::from(bgra[p01]);
-            let g01 = i32::from(bgra[p01 + 1]);
-            let r01 = i32::from(bgra[p01 + 2]);
-
-            let b10 = i32::from(bgra[p10]);
-            let g10 = i32::from(bgra[p10 + 1]);
-            let r10 = i32::from(bgra[p10 + 2]);
-
-            let b11 = i32::from(bgra[p11]);
-            let g11 = i32::from(bgra[p11 + 1]);
-            let r11 = i32::from(bgra[p11 + 2]);
-
-            y_plane[y_row0 + bx] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16)
-                .clamp(16, 235) as u8;
-            y_plane[y_row0 + bx + 1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16)
-                .clamp(16, 235) as u8;
-            y_plane[y_row1 + bx] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16)
-                .clamp(16, 235) as u8;
-            y_plane[y_row1 + bx + 1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16)
-                .clamp(16, 235) as u8;
+            yr0[0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            yr0[1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            yr1[0] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            yr1[1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
 
             let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
             let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
             let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-            let u = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240);
-            let v = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(16, 240);
-
-            uv_plane[uv_row + bx] = u as u8;
-            uv_plane[uv_row + bx + 1] = v as u8;
+            uvr[0] =
+                (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
+            uvr[1] =
+                (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
         }
     }
+}
+
+/// 计算源尺寸在目标画布内保持宽高比的居中矩形 (dx, dy, dw, dh)
+pub fn compute_fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (i32, i32, i32, i32) {
+    let sw = f64::from(src_w.max(1));
+    let sh = f64::from(src_h.max(1));
+    let dw_f = f64::from(dst_w.max(1));
+    let dh_f = f64::from(dst_h.max(1));
+    let scale = (dw_f / sw).min(dh_f / sh);
+    let fit_w = ((sw * scale).round() as i32).clamp(1, dst_w.max(1) as i32);
+    let fit_h = ((sh * scale).round() as i32).clamp(1, dst_h.max(1) as i32);
+    let dx = (dst_w as i32 - fit_w) / 2;
+    let dy = (dst_h as i32 - fit_h) / 2;
+    (dx, dy, fit_w, fit_h)
 }
 
 #[inline]
@@ -489,6 +532,13 @@ impl DibSurface {
         let len = (self.width as usize) * (self.height as usize) * 4;
         unsafe { std::slice::from_raw_parts(self.bits, len) }
     }
+
+    fn clear_black(&self) {
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        unsafe {
+            std::ptr::write_bytes(self.bits, 0, len);
+        }
+    }
 }
 
 impl Drop for DibSurface {
@@ -625,13 +675,13 @@ fn run_record_loop(
         }
     };
 
-    let src_w = region.width.max(2);
-    let src_h = region.height.max(2);
-    let need_scale = src_w.abs_diff(out_w) > 1 || src_h.abs_diff(out_h) > 1;
-    let src_surface = match DibSurface::new(
+    let init_src_w = region.width.max(2);
+    let init_src_h = region.height.max(2);
+    let init_need_scale = init_src_w.abs_diff(out_w) > 1 || init_src_h.abs_diff(out_h) > 1;
+    let mut src_surface = match DibSurface::new(
         screen_dc.0,
-        if need_scale { src_w } else { out_w },
-        if need_scale { src_h } else { out_h },
+        if init_need_scale { init_src_w } else { out_w },
+        if init_need_scale { init_src_h } else { out_h },
         false,
     ) {
         Ok(s) => s,
@@ -641,7 +691,7 @@ fn run_record_loop(
             return RecordOutcome::Error(e);
         }
     };
-    let dst_surface = if need_scale {
+    let mut dst_surface: Option<DibSurface> = if init_need_scale {
         match DibSurface::new(screen_dc.0, out_w, out_h, true) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -661,6 +711,7 @@ fn run_record_loop(
     let mut last_sample_time_100ns = -frame_dur_100ns;
     let mut next_frame_elapsed = Duration::ZERO;
     let mut write_err: Option<String> = None;
+    let mut was_minimized = false;
 
     loop {
         if ctrl.cancel.load(Ordering::Acquire) || ctrl.stop.load(Ordering::Acquire) {
@@ -668,7 +719,9 @@ fn run_record_loop(
         }
 
         if ctrl.paused.load(Ordering::Acquire) {
-            active_elapsed += segment_start.elapsed();
+            if !was_minimized {
+                active_elapsed += segment_start.elapsed();
+            }
             ctrl.elapsed_ms
                 .store(active_elapsed.as_millis() as u64, Ordering::Relaxed);
             ctrl.wait_while_paused();
@@ -677,22 +730,121 @@ fn run_record_loop(
             }
             segment_start = Instant::now();
             next_frame_elapsed = active_elapsed;
+            was_minimized = false;
+        }
+
+        // 实时解析采集矩形（绑定窗口时跟随移动/缩放；窗口关闭则自动停止并保存）
+        let (cap_x, cap_y, cap_w, cap_h) = if let Some(tr) = region.track {
+            match query_window_live_state(tr.hwnd) {
+                WindowLiveState::Closed => {
+                    ctrl.target_minimized.store(false, Ordering::Relaxed);
+                    break;
+                }
+                WindowLiveState::Minimized => {
+                    if !was_minimized {
+                        active_elapsed += segment_start.elapsed();
+                        ctrl.elapsed_ms
+                            .store(active_elapsed.as_millis() as u64, Ordering::Relaxed);
+                        was_minimized = true;
+                    }
+                    ctrl.target_minimized.store(true, Ordering::Relaxed);
+                    ctrl.wait_timeout(frame_interval);
+                    continue;
+                }
+                WindowLiveState::Visible {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    if was_minimized {
+                        was_minimized = false;
+                        segment_start = Instant::now();
+                        next_frame_elapsed = active_elapsed;
+                    }
+                    ctrl.target_minimized.store(false, Ordering::Relaxed);
+                    let (cx, cy, cw, ch) = if tr.full_window {
+                        (x, y, width.max(2), height.max(2))
+                    } else {
+                        (
+                            x + tr.offset_x,
+                            y + tr.offset_y,
+                            region.width.max(2),
+                            region.height.max(2),
+                        )
+                    };
+                    ctrl.live_x.store(cx, Ordering::Relaxed);
+                    ctrl.live_y.store(cy, Ordering::Relaxed);
+                    ctrl.live_w.store(cw, Ordering::Relaxed);
+                    ctrl.live_h.store(ch, Ordering::Relaxed);
+                    (cx, cy, cw, ch)
+                }
+            }
+        } else {
+            (region.x, region.y, region.width.max(2), region.height.max(2))
+        };
+
+        let need_scale = cap_w.abs_diff(out_w) > 1 || cap_h.abs_diff(out_h) > 1;
+        let want_src_w = if need_scale { cap_w } else { out_w };
+        let want_src_h = if need_scale { cap_h } else { out_h };
+        if src_surface.width != want_src_w || src_surface.height != want_src_h {
+            match DibSurface::new(screen_dc.0, want_src_w, want_src_h, false) {
+                Ok(s) => src_surface = s,
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if need_scale && dst_surface.is_none() {
+            match DibSurface::new(screen_dc.0, out_w, out_h, true) {
+                Ok(s) => dst_surface = Some(s),
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
         }
 
         let cap_start = active_elapsed + segment_start.elapsed();
-        let blt_ok = unsafe {
-            BitBlt(
-                src_surface.dc,
-                0,
-                0,
-                src_surface.width as i32,
-                src_surface.height as i32,
-                Some(screen_dc.0),
-                region.x,
-                region.y,
-                SRCCOPY | CAPTUREBLT,
+        let (vx0, vy0, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
             )
-            .is_ok()
+        };
+        let sw = src_surface.width as i32;
+        let sh = src_surface.height as i32;
+        let ix0 = cap_x.max(vx0);
+        let iy0 = cap_y.max(vy0);
+        let ix1 = (cap_x + sw).min(vx0 + vw);
+        let iy1 = (cap_y + sh).min(vy0 + vh);
+
+        let full_inside = ix0 == cap_x && iy0 == cap_y && ix1 == cap_x + sw && iy1 == cap_y + sh;
+        let blt_ok = if ix1 > ix0 && iy1 > iy0 {
+            if !full_inside {
+                src_surface.clear_black();
+            }
+            unsafe {
+                // 不带 CAPTUREBLT，避免 4K/5K 下触发 DWM 慢路径大幅拖慢帧率
+                BitBlt(
+                    src_surface.dc,
+                    ix0 - cap_x,
+                    iy0 - cap_y,
+                    ix1 - ix0,
+                    iy1 - iy0,
+                    Some(screen_dc.0),
+                    ix0,
+                    iy0,
+                    SRCCOPY,
+                )
+                .is_ok()
+            }
+        } else {
+            src_surface.clear_black();
+            true
         };
         if !blt_ok {
             write_err = Some("BitBlt 采集画面失败".into());
@@ -700,23 +852,25 @@ fn run_record_loop(
         }
 
         if spec.include_cursor {
-            draw_cursor_on_dc(
-                src_surface.dc,
-                region.x,
-                region.y,
-                src_surface.width as i32,
-                src_surface.height as i32,
-            );
+            draw_cursor_on_dc(src_surface.dc, cap_x, cap_y, sw, sh);
         }
 
-        let frame_bgra = if let Some(ref dst) = dst_surface {
+        let frame_bgra = if need_scale {
+            let Some(ref dst) = dst_surface else {
+                write_err = Some("缩放缓冲未就绪".into());
+                break;
+            };
+            let (dx, dy, dw, dh) = compute_fit_rect(src_surface.width, src_surface.height, out_w, out_h);
+            if dx > 0 || dy > 0 || dw < out_w as i32 || dh < out_h as i32 {
+                dst.clear_black();
+            }
             let ok = unsafe {
                 StretchBlt(
                     dst.dc,
-                    0,
-                    0,
-                    dst.width as i32,
-                    dst.height as i32,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
                     Some(src_surface.dc),
                     0,
                     0,
@@ -777,7 +931,7 @@ fn run_record_loop(
         }
     }
 
-    if !ctrl.paused.load(Ordering::Acquire) {
+    if !ctrl.paused.load(Ordering::Acquire) && !was_minimized {
         active_elapsed += segment_start.elapsed();
     }
     let duration_ms = active_elapsed.as_millis() as u64;
@@ -830,6 +984,12 @@ pub fn start_recording(
         started: AtomicBool::new(false),
         finished: AtomicBool::new(false),
         elapsed_ms: AtomicU64::new(0),
+        live_x: AtomicI32::new(region.x),
+        live_y: AtomicI32::new(region.y),
+        live_w: AtomicU32::new(region.width),
+        live_h: AtomicU32::new(region.height),
+        target_minimized: AtomicBool::new(false),
+        tracking_window: region.track.is_some(),
         out_w,
         out_h,
         wake_lock: Mutex::new(0),
@@ -924,6 +1084,7 @@ mod tests {
             width: 160,
             height: 120,
             scale: 1.0,
+            track: None,
         };
         let spec = RecordSpec {
             resolution: RecordResolution::Original,
@@ -948,5 +1109,23 @@ mod tests {
         assert!(bytes.len() > 1024, "mp4 too small: {} bytes", bytes.len());
         assert_eq!(&bytes[4..8], b"ftyp", "missing MP4 ftyp box header");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_fit_rect_preserves_aspect_and_centers() {
+        // 同比例铺满
+        assert_eq!(compute_fit_rect(1920, 1080, 1280, 720), (0, 0, 1280, 720));
+        // 竖屏窗放入横屏画布：左右黑边居中
+        let (dx, dy, dw, dh) = compute_fit_rect(600, 1200, 1200, 800);
+        assert_eq!(dh, 800);
+        assert_eq!(dw, 400);
+        assert_eq!(dx, 400);
+        assert_eq!(dy, 0);
+        // 超宽窗放入标准画布：上下黑边居中
+        let (dx, dy, dw, dh) = compute_fit_rect(2000, 500, 1000, 1000);
+        assert_eq!(dw, 1000);
+        assert_eq!(dh, 250);
+        assert_eq!(dx, 0);
+        assert_eq!(dy, 375);
     }
 }

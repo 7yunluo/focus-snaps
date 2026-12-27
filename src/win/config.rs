@@ -230,6 +230,8 @@ pub struct Config {
     pub record_fps: u32,
     pub record_quality: RecordQuality,
     pub record_cursor: bool,
+    /// 从录屏/截图捕获中隐藏控制条与红框（WDA_EXCLUDEFROMCAPTURE；在虚拟显示器/串流画面下会导致控制条不可见，默认 false）
+    pub record_hide_hud: bool,
 }
 
 impl Default for Config {
@@ -249,6 +251,7 @@ impl Default for Config {
             record_fps: 30,
             record_quality: RecordQuality::Medium,
             record_cursor: true,
+            record_hide_hud: false,
         }
     }
 }
@@ -290,7 +293,8 @@ impl Config {
              record_resolution={}\n\
              record_fps={}\n\
              record_quality={}\n\
-             record_cursor={}\n",
+             record_cursor={}\n\
+             record_hide_hud={}\n",
             self.hotkey_snap.trim(),
             self.hotkey_full.trim(),
             self.hotkey_copy_full.trim(),
@@ -305,6 +309,7 @@ impl Config {
             normalize_record_fps(self.record_fps),
             self.record_quality.as_str(),
             self.record_cursor,
+            self.record_hide_hud,
         )
     }
 
@@ -353,6 +358,9 @@ impl Config {
                     }
                 }
                 "record_cursor" => cfg.record_cursor = matches!(v, "1" | "true" | "True" | "TRUE"),
+                "record_hide_hud" => {
+                    cfg.record_hide_hud = matches!(v, "1" | "true" | "True" | "TRUE")
+                }
                 _ => {}
             }
         }
@@ -631,6 +639,7 @@ mod tests {
             record_fps: 60,
             record_quality: RecordQuality::High,
             record_cursor: false,
+            record_hide_hud: true,
         };
         let text = cfg.serialize();
         let parsed = Config::parse(&text);
@@ -649,6 +658,7 @@ mod tests {
         assert_eq!(cfg.record_fps, 30);
         assert_eq!(cfg.record_quality, RecordQuality::Medium);
         assert!(cfg.record_cursor);
+        assert!(!cfg.record_hide_hud);
     }
 
     #[test]
