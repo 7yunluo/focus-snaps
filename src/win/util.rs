@@ -23,7 +23,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Pictures, FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    FOLDERID_Pictures, FOLDERID_RoamingAppData, FOLDERID_Videos, SHGetKnownFolderPath,
+    KF_FLAG_DEFAULT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, SystemParametersInfoW, HICON, ICONINFO, NONCLIENTMETRICSW,
@@ -150,6 +151,31 @@ pub fn default_save_dir() -> PathBuf {
     pictures.join("Screenshots")
 }
 
+/// 默认录屏保存目录（优先 FOCUSSNAPS_VIDEO_DIR，否则 Videos\Recordings）
+pub fn default_record_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("FOCUSSNAPS_VIDEO_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let videos = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None)
+            .ok()
+            .map(|pw| {
+                let s = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.as_ptr() as *const c_void));
+                s
+            })
+            .filter(|s| !s.is_empty())
+    }
+    .map(PathBuf::from)
+    .unwrap_or_else(|| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join("Videos")
+    });
+    videos.join("Recordings")
+}
+
 pub fn log_path() -> PathBuf {
     if let Ok(p) = std::env::var("FOCUSSNAPS_LOG") {
         if !p.trim().is_empty() {
@@ -251,6 +277,10 @@ impl SingleLock {
 
     pub fn tray() -> Option<Self> {
         Self::acquire("Local\\FocusSnapS_Tray")
+    }
+
+    pub fn recorder() -> Option<Self> {
+        Self::acquire("Local\\FocusSnapS_Recorder")
     }
 
     fn acquire(name: &str) -> Option<Self> {

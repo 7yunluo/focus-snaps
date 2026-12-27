@@ -831,6 +831,7 @@ pub fn paint_monitor(
     toolbar: Option<&ToolbarLayout>,
     hovered_ui: Option<UiHit>,
     show_hint: bool,
+    record_spec: Option<&str>,
     lookup_mosaic: &mut dyn FnMut(usize, &mut WinOutput) -> Option<(ID2D1Bitmap, (f64, f64), f64)>,
 ) {
     let (origin, size, scale, out_rect) = {
@@ -956,11 +957,11 @@ pub fn paint_monitor(
     }
 
     if sel.is_none() && show_hint {
-        draw_hint(rt, d2d, size, scale);
+        draw_hint(rt, d2d, size, scale, record_spec.is_some());
     }
 
     if let Some(tb) = toolbar {
-        draw_toolbar(rt, d2d, tb, doc, hovered_ui, accent);
+        draw_toolbar(rt, d2d, tb, doc, hovered_ui, accent, record_spec);
     }
 }
 
@@ -1177,8 +1178,18 @@ fn draw_badge(
     }
 }
 
-fn draw_hint(rt: &ID2D1RenderTarget, d2d: &D2dResources, size: (f64, f64), scale: f64) {
-    let text = "拖动框选或点选窗口 · 回车/双击复制 · Ctrl+S 保存 · Esc 退出";
+fn draw_hint(
+    rt: &ID2D1RenderTarget,
+    d2d: &D2dResources,
+    size: (f64, f64),
+    scale: f64,
+    record_mode: bool,
+) {
+    let text = if record_mode {
+        "拖动框选录制区域 · 单击窗口或桌面选区 · Enter 全屏录制 · Esc 取消"
+    } else {
+        "拖动框选或点选窗口 · 回车/双击复制 · Ctrl+S 保存 · Esc 退出"
+    };
     let Some(layout) = d2d.make_layout(text, (13.0 * scale) as f32, false, size.0 as f32, 200.0) else {
         return;
     };
@@ -1191,7 +1202,11 @@ fn draw_hint(rt: &ID2D1RenderTarget, d2d: &D2dResources, size: (f64, f64), scale
     let w = f64::from(m.width) + px * 2.0;
     let h = f64::from(m.height) + py * 2.0;
     let x = (size.0 - w) / 2.0;
-    let y = (size.1 - 48.0 * scale - h).max(8.0 * scale);
+    let y = if record_mode {
+        (36.0 * scale).max(8.0 * scale)
+    } else {
+        (size.1 - 48.0 * scale - h).max(8.0 * scale)
+    };
     if let (Some(bg), Some(fg)) = (
         brush(rt, (0.094, 0.075, 0.063), 0.84),
         brush(rt, (0.933, 0.886, 0.863), 1.0),
@@ -1231,6 +1246,7 @@ fn draw_toolbar(
     doc: &WinDoc,
     hovered: Option<UiHit>,
     accent: (f64, f64, f64),
+    record_spec: Option<&str>,
 ) {
     let s = tb.scale;
     let bg_color = (24.0 / 255.0, 19.0 / 255.0, 16.0 / 255.0);
@@ -1279,7 +1295,9 @@ fn draw_toolbar(
                 };
                 unsafe { rt.FillRoundedRectangle(&rr, &b) };
             }
-        } else if is_hover && !matches!(item.hit, UiHit::WidthValue) {
+        } else if is_hover
+            && !matches!(item.hit, UiHit::WidthValue | UiHit::RecordSpec | UiHit::RecordStart)
+        {
             if let Some(b) = brush(rt, accent, 0.16) {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: rect_f(r.0, r.1, r.2, r.3),
@@ -1341,6 +1359,41 @@ fn draw_toolbar(
             UiHit::Copy => draw_centered_text(rt, d2d, "复制", r, 12.0 * s, light_accent),
             UiHit::Save => draw_centered_text(rt, d2d, "保存", r, 12.0 * s, fg_color),
             UiHit::Cancel => draw_centered_text(rt, d2d, "取消", r, 12.0 * s, fg_color),
+            UiHit::RecordSpec => {
+                if let Some(spec) = record_spec {
+                    let muted = (0.76, 0.72, 0.70);
+                    draw_centered_text(rt, d2d, spec, r, 11.5 * s, muted);
+                }
+            }
+            UiHit::RecordStart => {
+                let rec_col = if is_hover {
+                    (0.94, 0.30, 0.28)
+                } else {
+                    (0.89, 0.22, 0.21)
+                };
+                if let Some(rb) = brush(rt, rec_col, 1.0) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(r.0, r.1, r.2, r.3),
+                        radiusX: (7.0 * s) as f32,
+                        radiusY: (7.0 * s) as f32,
+                    };
+                    unsafe { rt.FillRoundedRectangle(&rr, &rb) };
+                }
+                if let Some(wb) = brush(rt, (1.0, 1.0, 1.0), 1.0) {
+                    let dot = D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: (r.0 + 13.0 * s) as f32,
+                            Y: ((r.1 + r.3) / 2.0) as f32,
+                        },
+                        radiusX: (3.8 * s) as f32,
+                        radiusY: (3.8 * s) as f32,
+                    };
+                    unsafe { rt.FillEllipse(&dot, &wb) };
+                }
+                let text_r = (r.0 + 18.0 * s, r.1, r.2 - 4.0 * s, r.3);
+                draw_centered_text(rt, d2d, "开始录制", text_r, 12.0 * s, (1.0, 1.0, 1.0));
+            }
+            UiHit::RecordFull => draw_centered_text(rt, d2d, "全屏录制", r, 12.0 * s, fg_color),
             _ => {}
         }
     }

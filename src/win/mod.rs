@@ -5,6 +5,8 @@ pub mod config;
 pub mod export;
 pub mod overlay;
 pub mod paint;
+pub mod record;
+pub mod record_ui;
 pub mod settings;
 pub mod theme;
 pub mod tray;

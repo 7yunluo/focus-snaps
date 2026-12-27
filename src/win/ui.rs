@@ -18,6 +18,9 @@ pub enum UiHit {
     Copy,
     Save,
     Cancel,
+    RecordSpec,
+    RecordStart,
+    RecordFull,
     Swatch(usize),
     PaletteBg,
     BarBg,
@@ -80,7 +83,10 @@ pub fn tooltip_for(hit: UiHit) -> Option<String> {
         UiHit::Redo => Some("重做（Ctrl+Shift+Z）".into()),
         UiHit::Copy => Some("复制到剪贴板（回车/空格/双击）".into()),
         UiHit::Save => Some("保存到图片目录（Ctrl+S）".into()),
-        UiHit::Cancel => Some("退出截图（Esc）".into()),
+        UiHit::Cancel => Some("退出（Esc）".into()),
+        UiHit::RecordSpec => Some("当前录屏规格（可在托盘「设置...」中修改）".into()),
+        UiHit::RecordStart => Some("开始录制选区（回车/空格/双击）".into()),
+        UiHit::RecordFull => Some("直接录制整块显示器".into()),
         UiHit::Swatch(i) => PALETTE.get(i).map(|(_, hex)| (*hex).to_string()),
         UiHit::PaletteBg | UiHit::BarBg => None,
     }
@@ -248,6 +254,88 @@ pub fn compute_layout(
         palette_rect,
         items,
         swatches,
+        scale: s,
+    }
+}
+
+/// 录屏选区模式下的单行紧凑控制条：[⠿ 把手] [规格标签] [● 开始录制] [全屏录制] [取消]
+pub fn compute_record_layout(
+    sel_local: Rect4,
+    area: (f64, f64),
+    scale: f64,
+    manual: Option<(f64, f64)>,
+    spec_text: &str,
+) -> ToolbarLayout {
+    let s = scale.max(0.75);
+    let pad = 6.0 * s;
+    let gap = 5.0 * s;
+    let btn_h = 28.0 * s;
+    let grip_w = 18.0 * s;
+    let char_count = spec_text.chars().count() as f64;
+    let spec_w = (char_count * 7.8 * s + 16.0 * s).clamp(96.0 * s, 210.0 * s);
+    let start_w = 88.0 * s;
+    let full_w = 68.0 * s;
+    let cancel_w = 46.0 * s;
+
+    let bar_w = pad * 2.0 + grip_w + gap + spec_w + gap + start_w + gap + full_w + gap + cancel_w;
+    let bar_h = pad * 2.0 + btn_h;
+
+    let (bx, by) = if let Some((mx, my)) = manual {
+        (
+            mx.clamp(0.0, (area.0 - bar_w).max(0.0)),
+            my.clamp(0.0, (area.1 - bar_h).max(0.0)),
+        )
+    } else {
+        let m = 10.0 * s;
+        let edge = 8.0 * s;
+        let (sx0, sy0, sx1, sy1) = sel_local;
+        let x = ((sx0 + sx1) / 2.0 - bar_w / 2.0).clamp(edge, (area.0 - bar_w - edge).max(edge));
+        let y = if sy1 + m + bar_h <= area.1 - edge {
+            sy1 + m
+        } else if sy0 - m - bar_h >= 4.0 * s {
+            sy0 - m - bar_h
+        } else {
+            (sy1 - bar_h - m).max(edge)
+        };
+        (
+            x.clamp(0.0, (area.0 - bar_w).max(0.0)),
+            y.clamp(0.0, (area.1 - bar_h).max(0.0)),
+        )
+    };
+
+    let mut items = Vec::with_capacity(5);
+    let mut x = bx + pad;
+    let y = by + pad;
+    items.push(HitItem {
+        rect: (x, y, x + grip_w, y + btn_h),
+        hit: UiHit::Grip,
+    });
+    x += grip_w + gap;
+    items.push(HitItem {
+        rect: (x, y, x + spec_w, y + btn_h),
+        hit: UiHit::RecordSpec,
+    });
+    x += spec_w + gap;
+    items.push(HitItem {
+        rect: (x, y, x + start_w, y + btn_h),
+        hit: UiHit::RecordStart,
+    });
+    x += start_w + gap;
+    items.push(HitItem {
+        rect: (x, y, x + full_w, y + btn_h),
+        hit: UiHit::RecordFull,
+    });
+    x += full_w + gap;
+    items.push(HitItem {
+        rect: (x, y, x + cancel_w, y + btn_h),
+        hit: UiHit::Cancel,
+    });
+
+    ToolbarLayout {
+        bar_rect: (bx, by, bx + bar_w, by + bar_h),
+        palette_rect: None,
+        items,
+        swatches: Vec::new(),
         scale: s,
     }
 }

@@ -280,15 +280,21 @@ pub fn rgb_hex(c: (f64, f64, f64)) -> String {
     )
 }
 
-/// 避免文件重名覆盖
-pub fn unique_path(dir: &Path, base: &str) -> PathBuf {
-    let mut p = dir.join(format!("{base}.png"));
+/// 避免文件重名覆盖（可指定扩展名，不带前导点）
+pub fn unique_path_with_ext(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let ext = ext.trim_start_matches('.');
+    let mut p = dir.join(format!("{stem}.{ext}"));
     let mut i = 2;
     while p.exists() {
-        p = dir.join(format!("{base}-{i}.png"));
+        p = dir.join(format!("{stem}-{i}.{ext}"));
         i += 1;
     }
     p
+}
+
+/// 避免文件重名覆盖
+pub fn unique_path(dir: &Path, base: &str) -> PathBuf {
+    unique_path_with_ext(dir, base, "png")
 }
 
 /// BGRA8888 → RGBA8888

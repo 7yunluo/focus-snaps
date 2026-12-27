@@ -29,18 +29,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
     GetWindowTextW, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS,
-    ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, HICON, HMENU, IDC_ARROW, IDC_HAND, SW_RESTORE,
-    SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_PAINT, WM_SETFONT,
-    WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS, ES_AUTOHSCROLL, ES_NUMBER,
+    GWLP_USERDATA, HICON, HMENU, IDC_ARROW, IDC_HAND, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_PAINT, WM_SETFONT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::win::config::{
-    format_hotkey, is_auto_start_enabled, is_modifier_vk, parse_hotkey, Config,
+    format_hotkey, is_auto_start_enabled, is_modifier_vk, normalize_record_fps, parse_hotkey,
+    Config, RecordQuality, RecordResolution, RECORD_FPS_OPTIONS,
 };
-use crate::win::util::{create_app_icon, create_ui_font, default_save_dir, from_wide, wide};
+use crate::win::util::{
+    create_app_icon, create_ui_font, default_record_dir, default_save_dir, from_wide, wide,
+};
 
 pub const WM_SUSPEND_HOTKEYS: u32 = WM_APP + 3;
 pub const WM_RESUME_HOTKEYS: u32 = WM_APP + 4;
@@ -48,13 +52,18 @@ pub const WM_RESUME_HOTKEYS: u32 = WM_APP + 4;
 const ID_CLEAR_SNAP: usize = 201;
 const ID_CLEAR_FULL: usize = 202;
 const ID_CLEAR_COPY: usize = 203;
+const ID_CLEAR_REC_REGION: usize = 215;
+const ID_CLEAR_REC_FULL: usize = 216;
 const ID_BROWSE_DIR: usize = 204;
 const ID_DEFAULT_DIR: usize = 205;
+const ID_BROWSE_REC_DIR: usize = 217;
+const ID_DEFAULT_REC_DIR: usize = 218;
 const ID_WIDTH_MINUS: usize = 206;
 const ID_WIDTH_PLUS: usize = 207;
 const ID_CHK_CURSOR: usize = 208;
 const ID_CHK_NOTIFY: usize = 209;
 const ID_CHK_AUTOSTART: usize = 210;
+const ID_CHK_REC_CURSOR: usize = 219;
 const ID_RESET: usize = 211;
 const ID_OK: usize = 212;
 const ID_CANCEL: usize = 213;
@@ -63,7 +72,8 @@ const ID_APPLY: usize = 214;
 const HOTKEY_BOX_CLASS: &str = "FocusSnapSHotkeyBox";
 const SETTINGS_CLASS: &str = "FocusSnapSSettingsWin";
 
-pub type ApplyCallback = Rc<RefCell<Box<dyn FnMut(Config, bool) -> Result<(), String>>>>;
+/// Ok(None) 完全成功；Ok(Some(warning)) 已保存但存在提醒；Err(msg) 校验失败或冲突回滚
+pub type ApplyCallback = Rc<RefCell<Box<dyn FnMut(Config, bool) -> Result<Option<String>, String>>>>;
 
 struct HotkeyBoxState {
     value: String,
@@ -82,13 +92,21 @@ struct SettingsState {
     hk_snap: HWND,
     hk_full: HWND,
     hk_copy: HWND,
+    hk_rec_region: HWND,
+    hk_rec_full: HWND,
     edit_dir: HWND,
     edit_width: HWND,
     chk_cursor: HWND,
     chk_notify: HWND,
+    combo_res: HWND,
+    combo_fps: HWND,
+    combo_quality: HWND,
+    edit_rec_dir: HWND,
+    chk_rec_cursor: HWND,
     chk_autostart: HWND,
     status_label: HWND,
     status_is_error: bool,
+    status_is_warning: bool,
     on_apply: ApplyCallback,
 }
 
@@ -391,13 +409,41 @@ fn set_checked(hwnd: HWND, checked: bool) {
 
 fn set_status(st: &mut SettingsState, msg: &str, is_error: bool) {
     st.status_is_error = is_error;
+    st.status_is_warning = false;
     set_window_text(st.status_label, msg);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(st.status_label), None, true);
     }
 }
 
-fn pick_folder(owner: HWND, initial: &str) -> Option<String> {
+fn set_status_warning(st: &mut SettingsState, msg: &str) {
+    st.status_is_error = false;
+    st.status_is_warning = true;
+    set_window_text(st.status_label, msg);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(st.status_label), None, true);
+    }
+}
+
+fn combo_add(hwnd: HWND, text: &str) {
+    let w = wide(text);
+    unsafe {
+        let _ = SendMessageW(hwnd, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
+    }
+}
+
+fn combo_set_sel(hwnd: HWND, idx: usize) {
+    unsafe {
+        let _ = SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(idx)), None);
+    }
+}
+
+fn combo_get_sel(hwnd: HWND) -> usize {
+    let res = unsafe { SendMessageW(hwnd, CB_GETCURSEL, None, None).0 };
+    if res < 0 { 0 } else { res as usize }
+}
+
+fn pick_folder(owner: HWND, title_text: &str, initial: &str) -> Option<String> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -405,7 +451,7 @@ fn pick_folder(owner: HWND, initial: &str) -> Option<String> {
         dialog
             .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
             .ok()?;
-        let title = wide("选择截图保存目录");
+        let title = wide(title_text);
         let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
         let _ = initial;
         if dialog.Show(Some(owner)).is_err() {
@@ -427,24 +473,26 @@ fn collect_form(st: &SettingsState) -> Result<(Config, bool), String> {
     let hotkey_snap = get_hotkey_box_value(st.hk_snap);
     let hotkey_full = get_hotkey_box_value(st.hk_full);
     let hotkey_copy_full = get_hotkey_box_value(st.hk_copy);
+    let hotkey_record_region = get_hotkey_box_value(st.hk_rec_region);
+    let hotkey_record_full = get_hotkey_box_value(st.hk_rec_full);
 
-    let parsed_snap = parse_hotkey(&hotkey_snap)?;
-    let parsed_full = parse_hotkey(&hotkey_full)?;
-    let parsed_copy = parse_hotkey(&hotkey_copy_full)?;
-
-    if let (Some(a), Some(b)) = (parsed_snap, parsed_full) {
-        if a == b {
-            return Err("「区域截图」与「整屏保存」快捷键不能相同".into());
-        }
-    }
-    if let (Some(a), Some(b)) = (parsed_snap, parsed_copy) {
-        if a == b {
-            return Err("「区域截图」与「整屏复制」快捷键不能相同".into());
-        }
-    }
-    if let (Some(a), Some(b)) = (parsed_full, parsed_copy) {
-        if a == b {
-            return Err("「整屏保存」与「整屏复制」快捷键不能相同".into());
+    let entries = [
+        ("区域截图", parse_hotkey(&hotkey_snap)?),
+        ("整屏保存", parse_hotkey(&hotkey_full)?),
+        ("整屏复制", parse_hotkey(&hotkey_copy_full)?),
+        ("框选录屏", parse_hotkey(&hotkey_record_region)?),
+        ("全屏录屏", parse_hotkey(&hotkey_record_full)?),
+    ];
+    for i in 0..entries.len() {
+        for j in (i + 1)..entries.len() {
+            if let (Some(a), Some(b)) = (entries[i].1, entries[j].1) {
+                if a == b {
+                    return Err(format!(
+                        "「{}」与「{}」快捷键不能相同",
+                        entries[i].0, entries[j].0
+                    ));
+                }
+            }
         }
     }
 
@@ -457,14 +505,25 @@ fn collect_form(st: &SettingsState) -> Result<(Config, bool), String> {
         return Err("默认线宽必须在 1 到 24 之间".into());
     }
 
+    let res_idx = combo_get_sel(st.combo_res).min(RecordResolution::ALL.len() - 1);
+    let fps_idx = combo_get_sel(st.combo_fps).min(RECORD_FPS_OPTIONS.len() - 1);
+    let q_idx = combo_get_sel(st.combo_quality).min(RecordQuality::ALL.len() - 1);
+
     let cfg = Config {
         hotkey_snap,
         hotkey_full,
         hotkey_copy_full,
+        hotkey_record_region,
+        hotkey_record_full,
         save_dir: get_window_text(st.edit_dir).trim().to_string(),
         include_cursor: is_checked(st.chk_cursor),
         show_notifications: is_checked(st.chk_notify),
         default_width: width,
+        record_save_dir: get_window_text(st.edit_rec_dir).trim().to_string(),
+        record_resolution: RecordResolution::ALL[res_idx],
+        record_fps: RECORD_FPS_OPTIONS[fps_idx],
+        record_quality: RecordQuality::ALL[q_idx],
+        record_cursor: is_checked(st.chk_rec_cursor),
     };
     let autostart = is_checked(st.chk_autostart);
     Ok((cfg, autostart))
@@ -475,8 +534,12 @@ fn apply_settings(st: &mut SettingsState) -> bool {
         Ok((cfg, autostart)) => {
             let res = (st.on_apply.borrow_mut())(cfg, autostart);
             match res {
-                Ok(()) => {
+                Ok(None) => {
                     set_status(st, "设置已保存并生效", false);
+                    true
+                }
+                Ok(Some(warn)) => {
+                    set_status_warning(st, &warn);
                     true
                 }
                 Err(e) => {
@@ -514,6 +577,8 @@ unsafe extern "system" fn settings_proc(
                 if ctrl == st.status_label {
                     let color = if st.status_is_error {
                         COLORREF(0x001E1EC8)
+                    } else if st.status_is_warning {
+                        COLORREF(0x000072B8)
                     } else {
                         COLORREF(0x00247A18)
                     };
@@ -539,14 +604,25 @@ unsafe extern "system" fn settings_proc(
                 ID_CLEAR_SNAP => set_hotkey_box_value(st.hk_snap, ""),
                 ID_CLEAR_FULL => set_hotkey_box_value(st.hk_full, ""),
                 ID_CLEAR_COPY => set_hotkey_box_value(st.hk_copy, ""),
+                ID_CLEAR_REC_REGION => set_hotkey_box_value(st.hk_rec_region, ""),
+                ID_CLEAR_REC_FULL => set_hotkey_box_value(st.hk_rec_full, ""),
                 ID_BROWSE_DIR => {
                     let cur = get_window_text(st.edit_dir);
-                    if let Some(dir) = pick_folder(hwnd, &cur) {
+                    if let Some(dir) = pick_folder(hwnd, "选择截图保存目录", &cur) {
                         set_window_text(st.edit_dir, &dir);
                     }
                 }
                 ID_DEFAULT_DIR => {
                     set_window_text(st.edit_dir, "");
+                }
+                ID_BROWSE_REC_DIR => {
+                    let cur = get_window_text(st.edit_rec_dir);
+                    if let Some(dir) = pick_folder(hwnd, "选择录屏保存目录", &cur) {
+                        set_window_text(st.edit_rec_dir, &dir);
+                    }
+                }
+                ID_DEFAULT_REC_DIR => {
+                    set_window_text(st.edit_rec_dir, "");
                 }
                 ID_WIDTH_MINUS => {
                     let v = get_window_text(st.edit_width)
@@ -571,10 +647,29 @@ unsafe extern "system" fn settings_proc(
                     set_hotkey_box_value(st.hk_snap, &def.hotkey_snap);
                     set_hotkey_box_value(st.hk_full, &def.hotkey_full);
                     set_hotkey_box_value(st.hk_copy, &def.hotkey_copy_full);
+                    set_hotkey_box_value(st.hk_rec_region, &def.hotkey_record_region);
+                    set_hotkey_box_value(st.hk_rec_full, &def.hotkey_record_full);
                     set_window_text(st.edit_dir, &def.save_dir);
                     set_window_text(st.edit_width, &def.default_width.to_string());
                     set_checked(st.chk_cursor, def.include_cursor);
                     set_checked(st.chk_notify, def.show_notifications);
+                    if let Some(i) = RecordResolution::ALL
+                        .iter()
+                        .position(|&r| r == def.record_resolution)
+                    {
+                        combo_set_sel(st.combo_res, i);
+                    }
+                    if let Some(i) = RECORD_FPS_OPTIONS.iter().position(|&f| f == def.record_fps) {
+                        combo_set_sel(st.combo_fps, i);
+                    }
+                    if let Some(i) = RecordQuality::ALL
+                        .iter()
+                        .position(|&q| q == def.record_quality)
+                    {
+                        combo_set_sel(st.combo_quality, i);
+                    }
+                    set_window_text(st.edit_rec_dir, &def.record_save_dir);
+                    set_checked(st.chk_rec_cursor, def.record_cursor);
                     set_checked(st.chk_autostart, false);
                     set_status(st, "已填入默认设置，点击「确定」或「应用」生效", false);
                 }
@@ -746,20 +841,17 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
         ..Default::default()
     };
+    let win_w = px(600);
+    let win_h = px(648);
     let (wx, wy) = if unsafe { windows::Win32::Graphics::Gdi::GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
         let rc = mi.rcWork;
-        let win_w = px(520);
-        let win_h = px(470);
-        (
-            rc.left + ((rc.right - rc.left) - win_w) / 2,
-            rc.top + ((rc.bottom - rc.top) - win_h) / 2,
-        )
+        let x = (rc.left + ((rc.right - rc.left) - win_w) / 2).max(rc.left);
+        let y = (rc.top + ((rc.bottom - rc.top) - win_h) / 2).max(rc.top);
+        (x, y)
     } else {
-        (px(200), px(200))
+        (px(200), px(100))
     };
 
-    let win_w = px(520);
-    let win_h = px(470);
     let cls = wide(SETTINGS_CLASS);
     let title = wide("FocusSnapS 设置");
     let hwnd = unsafe {
@@ -811,10 +903,13 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
     let base_grp = WS_CHILD.0 | WS_VISIBLE.0 | BS_GROUPBOX as u32;
     let base_edit = WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32;
 
-    let pad = px(16);
-    let cw = px(500) - pad * 2;
+    let base_combo =
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
 
-    // 分组 1：全局快捷键
+    let pad = px(16);
+    let cw = px(580) - pad * 2;
+
+    // 分组 1：全局快捷键（5 行：截图 3 + 录屏 2）
     let _g1 = create_child(
         hinst,
         hwnd,
@@ -823,15 +918,21 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_grp,
         0,
         pad,
-        px(12),
+        px(10),
         cw,
-        px(138),
+        px(184),
         0,
         bold_font,
     );
-    let row_y = [px(40), px(74), px(108)];
-    let labels = ["区域截图：", "整屏保存：", "整屏复制："];
-    for i in 0..3 {
+    let row_y = [px(34), px(64), px(94), px(124), px(154)];
+    let labels = [
+        "区域截图：",
+        "整屏保存：",
+        "整屏复制：",
+        "框选录屏：",
+        "全屏录屏：",
+    ];
+    for i in 0..5 {
         let _ = create_child(
             hinst,
             hwnd,
@@ -840,13 +941,15 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
             base_static,
             0,
             pad + px(14),
-            row_y[i] + px(4),
+            row_y[i] + px(3),
             px(86),
-            px(22),
+            px(20),
             0,
             font,
         );
     }
+    let hk_w = cw - px(104) - px(88);
+    let clear_x = pad + px(104) + hk_w + px(8);
     let hk_snap = create_hotkey_box(
         hinst,
         hwnd,
@@ -854,8 +957,8 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         &current.hotkey_snap,
         pad + px(104),
         row_y[0],
-        px(250),
-        px(26),
+        hk_w,
+        px(24),
         font,
     );
     let hk_full = create_hotkey_box(
@@ -865,8 +968,8 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         &current.hotkey_full,
         pad + px(104),
         row_y[1],
-        px(250),
-        px(26),
+        hk_w,
+        px(24),
         font,
     );
     let hk_copy = create_hotkey_box(
@@ -876,52 +979,57 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         &current.hotkey_copy_full,
         pad + px(104),
         row_y[2],
-        px(250),
-        px(26),
+        hk_w,
+        px(24),
         font,
     );
-    let _ = create_child(
+    let hk_rec_region = create_hotkey_box(
         hinst,
         hwnd,
-        "BUTTON",
-        "清除",
-        base_btn,
-        0,
-        pad + px(364),
-        row_y[0],
-        px(68),
-        px(26),
+        tray_hwnd,
+        &current.hotkey_record_region,
+        pad + px(104),
+        row_y[3],
+        hk_w,
+        px(24),
+        font,
+    );
+    let hk_rec_full = create_hotkey_box(
+        hinst,
+        hwnd,
+        tray_hwnd,
+        &current.hotkey_record_full,
+        pad + px(104),
+        row_y[4],
+        hk_w,
+        px(24),
+        font,
+    );
+    for (i, cid) in [
         ID_CLEAR_SNAP,
-        font,
-    );
-    let _ = create_child(
-        hinst,
-        hwnd,
-        "BUTTON",
-        "清除",
-        base_btn,
-        0,
-        pad + px(364),
-        row_y[1],
-        px(68),
-        px(26),
         ID_CLEAR_FULL,
-        font,
-    );
-    let _ = create_child(
-        hinst,
-        hwnd,
-        "BUTTON",
-        "清除",
-        base_btn,
-        0,
-        pad + px(364),
-        row_y[2],
-        px(68),
-        px(26),
         ID_CLEAR_COPY,
-        font,
-    );
+        ID_CLEAR_REC_REGION,
+        ID_CLEAR_REC_FULL,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = create_child(
+            hinst,
+            hwnd,
+            "BUTTON",
+            "清除",
+            base_btn,
+            0,
+            clear_x,
+            row_y[i],
+            px(66),
+            px(24),
+            *cid,
+            font,
+        );
+    }
 
     // 分组 2：截图与保存
     let _g2 = create_child(
@@ -932,9 +1040,9 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_grp,
         0,
         pad,
-        px(160),
+        px(202),
         cw,
-        px(154),
+        px(132),
         0,
         bold_font,
     );
@@ -946,12 +1054,13 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_static,
         0,
         pad + px(14),
-        px(190),
+        px(227),
         px(82),
-        px(22),
+        px(20),
         0,
         font,
     );
+    let dir_edit_w = cw - px(100) - px(140);
     let edit_dir = create_child(
         hinst,
         hwnd,
@@ -960,9 +1069,9 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_edit,
         WS_EX_CLIENTEDGE.0,
         pad + px(100),
-        px(186),
-        px(210),
-        px(26),
+        px(224),
+        dir_edit_w,
+        px(24),
         0,
         font,
     );
@@ -973,10 +1082,10 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         "浏览...",
         base_btn,
         0,
-        pad + px(316),
-        px(186),
+        pad + px(100) + dir_edit_w + px(6),
+        px(224),
         px(60),
-        px(26),
+        px(24),
         ID_BROWSE_DIR,
         font,
     );
@@ -987,10 +1096,10 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         "默认",
         base_btn,
         0,
-        pad + px(382),
-        px(186),
+        pad + px(100) + dir_edit_w + px(72),
+        px(224),
         px(54),
-        px(26),
+        px(24),
         ID_DEFAULT_DIR,
         font,
     );
@@ -1003,7 +1112,7 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_static,
         0,
         pad + px(100),
-        px(215),
+        px(251),
         cw - px(114),
         px(18),
         0,
@@ -1018,9 +1127,9 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_static,
         0,
         pad + px(14),
-        px(244),
+        px(277),
         px(82),
-        px(22),
+        px(20),
         0,
         font,
     );
@@ -1032,9 +1141,9 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_btn,
         0,
         pad + px(100),
-        px(241),
+        px(274),
         px(28),
-        px(25),
+        px(24),
         ID_WIDTH_MINUS,
         font,
     );
@@ -1046,9 +1155,9 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_edit | ES_NUMBER as u32,
         WS_EX_CLIENTEDGE.0,
         pad + px(134),
-        px(241),
+        px(274),
         px(46),
-        px(25),
+        px(24),
         0,
         font,
     );
@@ -1060,9 +1169,9 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_btn,
         0,
         pad + px(186),
-        px(241),
+        px(274),
         px(28),
-        px(25),
+        px(24),
         ID_WIDTH_PLUS,
         font,
     );
@@ -1074,8 +1183,8 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_static,
         0,
         pad + px(222),
-        px(245),
-        px(230),
+        px(278),
+        px(280),
         px(20),
         0,
         font,
@@ -1089,8 +1198,8 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_chk,
         0,
         pad + px(14),
-        px(278),
-        px(195),
+        px(304),
+        px(210),
         px(22),
         ID_CHK_CURSOR,
         font,
@@ -1101,20 +1210,243 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         hinst,
         hwnd,
         "BUTTON",
-        "截图完成后显示托盘通知",
+        "截图 / 录屏完成后显示托盘通知",
         base_chk,
         0,
-        pad + px(222),
-        px(278),
-        px(210),
+        pad + px(240),
+        px(304),
+        px(260),
         px(22),
         ID_CHK_NOTIFY,
         font,
     );
     set_checked(chk_notify, current.show_notifications);
 
-    // 分组 3：系统
+    // 分组 3：快速录屏规格（MP4 / H.264）
     let _g3 = create_child(
+        hinst,
+        hwnd,
+        "BUTTON",
+        "快速录屏规格（MP4 / H.264）",
+        base_grp,
+        0,
+        pad,
+        px(342),
+        cw,
+        px(140),
+        0,
+        bold_font,
+    );
+
+    let mut cx = pad + px(14);
+    let _ = create_child(
+        hinst,
+        hwnd,
+        "STATIC",
+        "分辨率：",
+        base_static,
+        0,
+        cx,
+        px(370),
+        px(54),
+        px(20),
+        0,
+        font,
+    );
+    cx += px(54);
+    let combo_res = create_child(
+        hinst,
+        hwnd,
+        "COMBOBOX",
+        "",
+        base_combo,
+        0,
+        cx,
+        px(366),
+        px(152),
+        px(220),
+        0,
+        font,
+    );
+    for r in RecordResolution::ALL {
+        combo_add(combo_res, r.label());
+    }
+    let res_idx = RecordResolution::ALL
+        .iter()
+        .position(|&r| r == current.record_resolution)
+        .unwrap_or(3);
+    combo_set_sel(combo_res, res_idx);
+    cx += px(152) + px(12);
+
+    let _ = create_child(
+        hinst,
+        hwnd,
+        "STATIC",
+        "帧率：",
+        base_static,
+        0,
+        cx,
+        px(370),
+        px(42),
+        px(20),
+        0,
+        font,
+    );
+    cx += px(42);
+    let combo_fps = create_child(
+        hinst,
+        hwnd,
+        "COMBOBOX",
+        "",
+        base_combo,
+        0,
+        cx,
+        px(366),
+        px(78),
+        px(180),
+        0,
+        font,
+    );
+    for f in RECORD_FPS_OPTIONS {
+        combo_add(combo_fps, &format!("{f} FPS"));
+    }
+    let norm_fps = normalize_record_fps(current.record_fps);
+    let fps_idx = RECORD_FPS_OPTIONS
+        .iter()
+        .position(|&f| f == norm_fps)
+        .unwrap_or(2);
+    combo_set_sel(combo_fps, fps_idx);
+    cx += px(78) + px(12);
+
+    let _ = create_child(
+        hinst,
+        hwnd,
+        "STATIC",
+        "画质：",
+        base_static,
+        0,
+        cx,
+        px(370),
+        px(42),
+        px(20),
+        0,
+        font,
+    );
+    cx += px(42);
+    let q_w = (pad + cw - px(14) - cx).max(px(110));
+    let combo_quality = create_child(
+        hinst,
+        hwnd,
+        "COMBOBOX",
+        "",
+        base_combo,
+        0,
+        cx,
+        px(366),
+        q_w,
+        px(180),
+        0,
+        font,
+    );
+    for q in RecordQuality::ALL {
+        combo_add(combo_quality, q.label());
+    }
+    let q_idx = RecordQuality::ALL
+        .iter()
+        .position(|&q| q == current.record_quality)
+        .unwrap_or(1);
+    combo_set_sel(combo_quality, q_idx);
+
+    let _ = create_child(
+        hinst,
+        hwnd,
+        "STATIC",
+        "录像目录：",
+        base_static,
+        0,
+        pad + px(14),
+        px(401),
+        px(82),
+        px(20),
+        0,
+        font,
+    );
+    let edit_rec_dir = create_child(
+        hinst,
+        hwnd,
+        "EDIT",
+        &current.record_save_dir,
+        base_edit,
+        WS_EX_CLIENTEDGE.0,
+        pad + px(100),
+        px(398),
+        dir_edit_w,
+        px(24),
+        0,
+        font,
+    );
+    let _ = create_child(
+        hinst,
+        hwnd,
+        "BUTTON",
+        "浏览...",
+        base_btn,
+        0,
+        pad + px(100) + dir_edit_w + px(6),
+        px(398),
+        px(60),
+        px(24),
+        ID_BROWSE_REC_DIR,
+        font,
+    );
+    let _ = create_child(
+        hinst,
+        hwnd,
+        "BUTTON",
+        "默认",
+        base_btn,
+        0,
+        pad + px(100) + dir_edit_w + px(72),
+        px(398),
+        px(54),
+        px(24),
+        ID_DEFAULT_REC_DIR,
+        font,
+    );
+    let default_rec_hint = format!("留空则保存至：{}", default_record_dir().display());
+    let _ = create_child(
+        hinst,
+        hwnd,
+        "STATIC",
+        &default_rec_hint,
+        base_static,
+        0,
+        pad + px(100),
+        px(425),
+        cw - px(114),
+        px(18),
+        0,
+        font,
+    );
+
+    let chk_rec_cursor = create_child(
+        hinst,
+        hwnd,
+        "BUTTON",
+        "录屏时包含鼠标指针",
+        base_chk,
+        0,
+        pad + px(14),
+        px(450),
+        px(260),
+        px(22),
+        ID_CHK_REC_CURSOR,
+        font,
+    );
+    set_checked(chk_rec_cursor, current.record_cursor);
+
+    // 分组 4：系统集成
+    let _g4 = create_child(
         hinst,
         hwnd,
         "BUTTON",
@@ -1122,9 +1454,9 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_grp,
         0,
         pad,
-        px(322),
+        px(490),
         cw,
-        px(54),
+        px(48),
         0,
         bold_font,
     );
@@ -1136,7 +1468,7 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_chk,
         0,
         pad + px(14),
-        px(344),
+        px(510),
         cw - px(28),
         px(22),
         ID_CHK_AUTOSTART,
@@ -1153,14 +1485,14 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         base_static,
         0,
         pad,
-        px(382),
+        px(544),
         cw,
         px(20),
         0,
         font,
     );
 
-    let btn_y = px(406);
+    let btn_y = px(568);
     let _ = create_child(
         hinst,
         hwnd,
@@ -1228,13 +1560,21 @@ pub fn open_or_focus(tray_hwnd: HWND, current: &Config, on_apply: ApplyCallback)
         hk_snap,
         hk_full,
         hk_copy,
+        hk_rec_region,
+        hk_rec_full,
         edit_dir,
         edit_width,
         chk_cursor,
         chk_notify,
+        combo_res,
+        combo_fps,
+        combo_quality,
+        edit_rec_dir,
+        chk_rec_cursor,
         chk_autostart,
         status_label,
         status_is_error: false,
+        status_is_warning: false,
         on_apply,
     });
     unsafe {

@@ -57,7 +57,8 @@ use crate::win::export;
 use crate::win::paint::{
     make_bitmap, measure_text, paint_monitor, D2dResources, TextEditState, WinDoc, WinOutput,
 };
-use crate::win::ui::{compute_layout, ToolbarLayout, UiHit};
+use crate::win::record::RecordRegion;
+use crate::win::ui::{compute_layout, compute_record_layout, ToolbarLayout, UiHit};
 use crate::win::util::{
     create_app_icon, default_save_dir, detach_own_console_if_standalone, log_export, trace, wide,
     SingleLock,
@@ -71,6 +72,12 @@ pub struct Options {
     pub save_dir: Option<PathBuf>,
     pub show_notifications: bool,
     pub default_width: f64,
+}
+
+pub struct RecordPickOptions {
+    pub only: Option<String>,
+    pub cursor: bool,
+    pub spec_summary: String,
 }
 
 const TIMER_BLINK: usize = 1;
@@ -147,6 +154,9 @@ struct Session {
     exit_code: i32,
     test_save_path: Option<String>,
     test_copy: bool,
+    record_mode: bool,
+    record_spec: String,
+    picked_region: Option<RecordRegion>,
 }
 
 struct WindowUserData {
@@ -185,13 +195,23 @@ fn active_toolbar_for(s: &Session, idx: usize) -> Option<ToolbarLayout> {
         r.3 - out.origin.1,
     );
     let manual = s.wins.get(idx).and_then(|w| w.manual_bar);
-    Some(compute_layout(
-        local_sel,
-        out.size,
-        out.dpi_scale,
-        manual,
-        s.palette_open,
-    ))
+    if s.record_mode {
+        Some(compute_record_layout(
+            local_sel,
+            out.size,
+            out.dpi_scale,
+            manual,
+            &s.record_spec,
+        ))
+    } else {
+        Some(compute_layout(
+            local_sel,
+            out.size,
+            out.dpi_scale,
+            manual,
+            s.palette_open,
+        ))
+    }
 }
 
 fn invalidate_all(s: &Session) {
@@ -333,6 +353,60 @@ fn ensure_selection(s: &mut Session, idx: usize) {
             y1: r.3,
         });
     }
+}
+
+fn region_from_selection(s: &Session, sel: Selection, fallback_idx: usize) -> Option<RecordRegion> {
+    let (x0, y0, x1, y1) = sel.normalized();
+    let w = (x1 - x0).round();
+    let h = (y1 - y0).round();
+    if w < 2.0 || h < 2.0 {
+        return None;
+    }
+    let scale = s
+        .doc
+        .out_at((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+        .or_else(|| s.doc.sel_output())
+        .or(Some(fallback_idx))
+        .and_then(|i| s.doc.outs.get(i))
+        .map(|o| o.dpi_scale)
+        .unwrap_or(1.0);
+    Some(RecordRegion {
+        x: x0.round() as i32,
+        y: y0.round() as i32,
+        width: w as u32,
+        height: h as u32,
+        scale,
+    })
+}
+
+fn region_from_monitor(s: &Session, idx: usize) -> Option<RecordRegion> {
+    let o = s.doc.outs.get(idx)?;
+    Some(RecordRegion {
+        x: o.origin.0.round() as i32,
+        y: o.origin.1.round() as i32,
+        width: o.phys_w,
+        height: o.phys_h,
+        scale: o.dpi_scale,
+    })
+}
+
+fn confirm_record_selection(s: &mut Session, idx: usize) {
+    let target_idx = s.pointer_at.map(|(i, ..)| i).unwrap_or(idx);
+    s.picked_region = match s.doc.sel {
+        Some(sel) => region_from_selection(s, sel, target_idx),
+        None => region_from_monitor(s, target_idx),
+    };
+    close_all(s, 0);
+}
+
+fn confirm_record_full(s: &mut Session, idx: usize) {
+    let target_idx = s
+        .doc
+        .sel_output()
+        .or_else(|| s.pointer_at.map(|(i, ..)| i))
+        .unwrap_or(idx);
+    s.picked_region = region_from_monitor(s, target_idx);
+    close_all(s, 0);
 }
 
 fn do_copy(s: &mut Session, idx: usize) {
@@ -812,7 +886,11 @@ fn on_drag_end(s: &mut Session, idx: usize, gx: f64, gy: f64) {
         s.last_click = Some((now, (gx, gy)));
         if close && s.doc.sel.is_some() && !matches!(s.doc.tool, Tool::Text | Tool::Number) {
             s.drag.moved = false;
-            do_copy(s, idx);
+            if s.record_mode {
+                confirm_record_selection(s, idx);
+            } else {
+                do_copy(s, idx);
+            }
             return;
         }
     }
@@ -920,10 +998,19 @@ fn handle_ui_hit(s: &mut Session, idx: usize, hit: UiHit, tb: &ToolbarLayout, gx
             false
         }
         UiHit::Cancel => {
+            s.picked_region = None;
             close_all(s, 0);
             false
         }
-        UiHit::BarBg | UiHit::PaletteBg | UiHit::WidthValue => true,
+        UiHit::RecordStart => {
+            confirm_record_selection(s, idx);
+            false
+        }
+        UiHit::RecordFull => {
+            confirm_record_full(s, idx);
+            false
+        }
+        UiHit::RecordSpec | UiHit::BarBg | UiHit::PaletteBg | UiHit::WidthValue => true,
     }
 }
 
@@ -1100,11 +1187,11 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
 
     if ctrl {
         match vk {
-            x if x == VK_C.0 => {
+            x if x == VK_C.0 && !s.record_mode => {
                 do_copy(s, target);
                 return false;
             }
-            x if x == VK_S.0 => {
+            x if x == VK_S.0 && !s.record_mode => {
                 do_save(s, target, None);
                 return false;
             }
@@ -1120,7 +1207,7 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
                 }
                 return true;
             }
-            x if x == VK_Z.0 => {
+            x if x == VK_Z.0 && !s.record_mode => {
                 if shift {
                     s.doc.redo();
                 } else {
@@ -1128,7 +1215,7 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
                 }
                 return true;
             }
-            x if x == VK_Y.0 => {
+            x if x == VK_Y.0 && !s.record_mode => {
                 s.doc.redo();
                 return true;
             }
@@ -1138,11 +1225,16 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
 
     match vk {
         x if x == VK_ESCAPE.0 => {
+            s.picked_region = None;
             close_all(s, 0);
             false
         }
         x if x == VK_RETURN.0 || x == VK_SPACE.0 => {
-            do_copy(s, target);
+            if s.record_mode {
+                confirm_record_selection(s, target);
+            } else {
+                do_copy(s, target);
+            }
             false
         }
         x if x == VK_DELETE.0 || x == VK_BACK.0 => {
@@ -1180,6 +1272,9 @@ fn handle_keydown(s: &mut Session, idx: usize, vk: u16) -> bool {
             false
         }
         _ => {
+            if s.record_mode {
+                return false;
+            }
             let tool = match vk {
                 x if x == VK_V.0 => Some(Tool::Select),
                 x if x == VK_B.0 => Some(Tool::Brush),
@@ -1301,8 +1396,15 @@ unsafe extern "system" fn wnd_proc(
                             doc,
                             wins,
                             text_edit,
+                            record_mode,
+                            record_spec,
                             ..
                         } = &mut *s;
+                        let rec_spec_opt = if *record_mode {
+                            Some(record_spec.as_str())
+                        } else {
+                            None
+                        };
                         let cache = &mut wins[idx].mosaic_bmps;
                         unsafe {
                             base_rt.BeginDraw();
@@ -1317,6 +1419,7 @@ unsafe extern "system" fn wnd_proc(
                             tb.as_ref(),
                             hovered,
                             show_hint,
+                            rec_spec_opt,
                             &mut |oidx, out| {
                                 if let Some(ref entry) = cache[oidx] {
                                     return Some(entry.clone());
@@ -1624,11 +1727,32 @@ unsafe extern "system" fn wnd_proc(
 
 /// 打开多显示器截图浮层并进入消息循环
 pub fn run(opts: Options) -> i32 {
+    run_session(opts, false, String::new()).0
+}
+
+/// 打开多显示器录屏框选浮层，返回用户确认的虚拟桌面物理像素区域
+pub fn pick_record_region(opts: RecordPickOptions) -> Option<RecordRegion> {
+    let (_code, region) = run_session(
+        Options {
+            only: opts.only,
+            cursor: opts.cursor,
+            notify_hwnd: None,
+            save_dir: None,
+            show_notifications: false,
+            default_width: 4.0,
+        },
+        true,
+        opts.spec_summary,
+    );
+    region
+}
+
+fn run_session(opts: Options, record_mode: bool, record_spec: String) -> (i32, Option<RecordRegion>) {
     detach_own_console_if_standalone();
     let Some(_lock) = SingleLock::overlay() else {
-        eprintln!("已经有一个截图浮层开着");
-        export::notify(opts.notify_hwnd, "FocusSnapS", "已经有一个截图浮层开着");
-        return 1;
+        eprintln!("已经有一个截图/录屏浮层开着");
+        export::notify(opts.notify_hwnd, "FocusSnapS", "已经有一个浮层开着");
+        return (1, None);
     };
 
     trace("overlay 启动");
@@ -1636,11 +1760,11 @@ pub fn run(opts: Options) -> i32 {
         Ok(m) if !m.is_empty() => m,
         Ok(_) => {
             eprintln!("没有找到任何显示器");
-            return 1;
+            return (1, None);
         }
         Err(e) => {
             eprintln!("探测显示器失败: {e}");
-            return 1;
+            return (1, None);
         }
     };
 
@@ -1650,7 +1774,7 @@ pub fn run(opts: Options) -> i32 {
             None => {
                 let names: Vec<_> = all_monitors.iter().map(|m| m.name.as_str()).collect();
                 eprintln!("找不到显示器 {only}（可用: {}）", names.join(", "));
-                return 1;
+                return (1, None);
             }
         }
     } else {
@@ -1684,14 +1808,14 @@ pub fn run(opts: Options) -> i32 {
     }
     if outs.is_empty() {
         eprintln!("没有一个显示器能抓取画面");
-        return 1;
+        return (1, None);
     }
 
     let d2d = match D2dResources::new() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");
-            return 1;
+            return (1, None);
         }
     };
 
@@ -1705,11 +1829,16 @@ pub fn run(opts: Options) -> i32 {
     let mut doc = WinDoc::new(outs, save_dir, accent);
     doc.width = opts.default_width.clamp(1.0, 24.0);
 
-    let test_save_path = std::env::var("FOCUSSNAPS_TEST_SAVE").ok();
-    let test_copy = std::env::var_os("FOCUSSNAPS_TEST_COPY").is_some();
-    let has_test_hook = std::env::var_os("FOCUSSNAPS_TEST_SELECT").is_some()
-        || test_save_path.is_some()
-        || test_copy;
+    let test_save_path = if record_mode {
+        None
+    } else {
+        std::env::var("FOCUSSNAPS_TEST_SAVE").ok()
+    };
+    let test_copy = !record_mode && std::env::var_os("FOCUSSNAPS_TEST_COPY").is_some();
+    let has_test_hook = !record_mode
+        && (std::env::var_os("FOCUSSNAPS_TEST_SELECT").is_some()
+            || test_save_path.is_some()
+            || test_copy);
 
     let sess = Rc::new(RefCell::new(Session {
         d2d,
@@ -1727,6 +1856,9 @@ pub fn run(opts: Options) -> i32 {
         exit_code: 0,
         test_save_path,
         test_copy,
+        record_mode,
+        record_spec,
+        picked_region: None,
     }));
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
@@ -1821,7 +1953,7 @@ pub fn run(opts: Options) -> i32 {
                 let _ = DestroyIcon(app_icon);
             }
         }
-        return 1;
+        return (1, None);
     }
 
     if let Some(w) = sess.borrow().wins.get(focus_idx) {
@@ -1847,7 +1979,10 @@ pub fn run(opts: Options) -> i32 {
         }
     }
 
-    let code = sess.borrow().exit_code;
+    let (code, picked) = {
+        let s = sess.borrow();
+        (s.exit_code, s.picked_region)
+    };
     if atom != 0 {
         unsafe {
             let _ = UnregisterClassW(PCWSTR(cls_name.as_ptr()), Some(hinstance.into()));
@@ -1858,7 +1993,7 @@ pub fn run(opts: Options) -> i32 {
             let _ = DestroyIcon(app_icon);
         }
     }
-    code
+    (code, picked)
 }
 
 #[cfg(test)]
@@ -1896,6 +2031,9 @@ mod tests {
             exit_code: 0,
             test_save_path: None,
             test_copy: false,
+            record_mode: false,
+            record_spec: String::new(),
+            picked_region: None,
         }
     }
 
